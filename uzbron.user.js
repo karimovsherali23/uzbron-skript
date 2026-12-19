@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.2.0
+// @version      1.3.0
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-idle
@@ -287,10 +287,42 @@
 
     function chunks(a, n) { var out = []; for (var i = 0; i < a.length; i += n) out.push(a.slice(i, i + n)); return out; }
 
+    /* Saytning ofertasi: bitta buyurtmada ko'pi bilan 4 yo'lovchi; chegirmali chiptalar alohida buyurtma bilan;
+     * turli vagonlar alohida buyurtma. Shu qoidalarga ko'ra yo'lovchilarni buyurtmalarga bo'ladi. Har bir buyurtmaga
+     * tanlangan joylarning ketma-ket bo'lagi beriladi (saytdagidek: bir buyurtmada joylar yonma-yon tanlanadi).
+     * -> [{people, seats}] yoki null (pastki joy talabini bajarib bo'lmasa). */
+    function planOrders(people, seats) {
+      var byKind = {}, keys = [];
+      people.forEach(function (p) {
+        var k = (p.discount && p.discount.type) || 'REGULAR';
+        if (!byKind[k]) { byKind[k] = []; keys.push(k); }
+        byKind[k].push(p);
+      });
+      var groups = [];
+      keys.forEach(function (k) { chunks(byKind[k], ORDER_MAX).forEach(function (g) { groups.push(g); }); });
+      var orders = permutations(groups.length).slice(0, 24);
+      for (var o = 0; o < orders.length; o++) {
+        var off = 0, plan = [], ok = true;
+        for (var i = 0; i < orders[o].length && ok; i++) {
+          var g = groups[orders[o][i]], part = seats.slice(off, off + g.length);
+          off += g.length;
+          try { plan.push({ people: assign(g, part), seats: part }); } catch (e) { ok = false; }
+        }
+        if (ok) return plan;
+      }
+      return null;
+    }
+    function permutations(n) {
+      if (n <= 1) return [[0].slice(0, n)];
+      var out = [];
+      permutations(n - 1).forEach(function (p) { for (var i = p.length; i >= 0; i--) out.push(p.slice(0, i).concat([n - 1], p.slice(i))); });
+      return out;
+    }
+
     return { KINDS: KINDS, KIND_LABEL: KIND_LABEL, ORDER_MAX: ORDER_MAX, kindOf: kindOf, mainSeats: mainSeats,
              sideSeats: sideSeats, candidates: candidates, tierPicks: tierPicks, choose: choose, assign: assign,
              isTogether: isTogether, splitDate: splitDate, ageOn: ageOn, ticket: ticket, reserveBody: reserveBody,
-             trainOk: trainOk, berthLabel: berthLabel, chunks: chunks, pad: pad };
+             trainOk: trainOk, berthLabel: berthLabel, chunks: chunks, planOrders: planOrders, pad: pad };
   })();
 
   if (typeof module === 'object' && module.exports) { module.exports = L; return; }
@@ -355,7 +387,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.2.0 (brauzer)'; },
+      version: function () { return '1.3.0 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -545,6 +577,21 @@
     res.until = now() + (res.ok ? 30 : 360) * 60 * 1000;
     st.discCache[key] = res;
     return res;
+  }
+  // Shu poyezdda sotiladigan chegirma turlari (sayt o'zi ham buyurtma sahifasida shuni so'raydi).
+  async function discountsAvailable(date, w, tr) {
+    var key = [date, w.dep.code, w.arv.code, tr.number].join('|');
+    var hit = st.availCache && st.availCache[key];
+    if (hit && hit.until > now()) return hit.kinds;
+    var p = date.split('-'), brand = tr.brand || '';
+    var r = await api('POST', '/api/v2/discounts/available', {
+      departureDate: p[2] + '.' + p[1] + '.' + p[0], departureStationCode: w.dep.code, arrivalStationCode: w.arv.code,
+      trainNumber: tr.number, provider: 'EXPRESS', salesChannel: 'ORDER_WEB',
+      vendorType: (brand === 'Afrosiyob' || brand === 'Jaloliddin Manguberdi') ? 'Afrosiyob' : 'Default' });
+    var kinds = (r.status === 200 && Array.isArray(r.json)) ? r.json.filter(function (x) { return typeof x === 'string'; }) : null;
+    st.availCache = st.availCache || {};
+    if (kinds) st.availCache[key] = { until: now() + 30 * 60 * 1000, kinds: kinds };
+    return kinds;   // null = bilib bo'lmadi
   }
   function refusalText(j, text, status) {
     var msg = '';
@@ -810,7 +857,13 @@
       var extra = people[id] || {}, item = Object.assign({}, fr, { lower: (w.lowerFor || []).indexOf(id) >= 0, discount: null });
       if (extra.discount) {
         if (!/^\d{14}$/.test(extra.pinfl || '')) { setStatus(w, 'paused', (friendNames[id] || '') + ': chegirma uchun JSHSHIR (14 raqam) kiritilmagan'); return null; }
-        var res = await checkDiscount(fr, extra, w, date, tr.brand || '');
+        var kinds = await discountsAvailable(date, w, tr), res;
+        if (kinds && !kinds.some(function (k) { return k === extra.discount || k.indexOf(extra.discount + '_') === 0; })) {
+          var why = '№' + tr.number + ' poyezdida "' + discName(extra.discount) + '" chegirmasi sotilmaydi';
+          if (!w.fullPriceOk) { var er = new Error(why); er.skip = true; throw er; }   // boshqa poyezdni ko'ramiz
+          res = { ok: false, msg: why };
+        }
+        else res = await checkDiscount(fr, extra, w, date, tr.brand || '');
         if (res.ok) item.discount = { type: extra.discount, pinfl: extra.pinfl, names: res.names };
         else if (!w.fullPriceOk) {
           setStatus(w, 'paused', (friendNames[id] || '') + ': chegirma tasdiqlanmadi — ' + res.msg);
@@ -837,7 +890,13 @@
       if (!picks.length) continue;
       if (!acc) { callUser(w, date, tr, picks[0]); return; }
       log(w.name + ': ' + dmy(date) + ' №' + tr.number + ' da mos joy bor, band qilyapman…', 'hit');
-      var ppl = await buildPeople(w, date, tr);
+      var ppl;
+      try { ppl = await buildPeople(w, date, tr); }
+      catch (e) {
+        if (!e.skip) throw e;
+        if (st['skip' + w.id + tr.number] !== date) { st['skip' + w.id + tr.number] = date; log(w.name + ': ' + e.message + ', boshqa poyezdlarni kutyapman.', 'err'); }
+        continue;
+      }
       if (!ppl) return;
       for (var k = 0; k < Math.min(3, picks.length); k++) {
         var r = await take(w, date, tr, picks[k], ppl, acc);
@@ -847,11 +906,9 @@
   }
 
   async function take(w, date, tr, pick, ppl, acc) {
-    var order;
-    try { order = L.assign(ppl, pick.seats); } catch (e) { return 'next'; }
-    var parts = L.chunks(order, L.ORDER_MAX).map(function (grp, i) {
-      return { people: grp, pick: Object.assign({}, pick, { seats: pick.seats.slice(i * L.ORDER_MAX, i * L.ORDER_MAX + grp.length) }) };
-    });
+    var plan = L.planOrders(ppl, pick.seats);
+    if (!plan) return 'next';
+    var parts = plan.map(function (pl) { return { people: pl.people, pick: Object.assign({}, pick, { seats: pl.seats }) }; });
     var made = [];
     for (var i = 0; i < parts.length; i++) {
       var body = L.reserveBody({ train: tr, pick: parts[i].pick, people: parts[i].people, date: date,
