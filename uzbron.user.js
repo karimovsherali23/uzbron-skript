@@ -1,0 +1,1278 @@
+// ==UserScript==
+// @name         UzBron — bilet kuzatuvi
+// @namespace    uzbron
+// @version      1.1.0
+// @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
+// @match        https://eticket.uzrailpass.uz/*
+// @run-at       document-idle
+// @noframes
+// @grant        none
+// @downloadURL  https://raw.githubusercontent.com/karimovsherali23/uzbron-skript/main/uzbron.user.js
+// @updateURL    https://raw.githubusercontent.com/karimovsherali23/uzbron-skript/main/uzbron.user.js
+// ==/UserScript==
+/* UzBron: kabinet va kuzatuv. eticket.uzrailpass.uz sahifasi ichida ishlaydi.
+ *
+ * Hamma so'rovlar saytning o'z sahifasidan, foydalanuvchi o'zi kirgan sessiya bilan,
+ * saytning o'z sahifalari yuboradigan so'rovlar bilan yuboriladi. Sayt 403/429 yoki
+ * cheklov qaytarsa, dastur to'xtab kutadi va xabar beradi: hech narsani aylanib o'tmaydi.
+ */
+(function (root) {
+  'use strict';
+
+  /* ===================== 1. Sof mantiq (tarmoqsiz, testlanadi) ===================== */
+  var L = (function () {
+    var KINDS = { plaskart: 'Плацкартный', kupe: 'Купе' };
+    var KIND_LABEL = { plaskart: 'Plaskart', kupe: 'Kupe' };
+    var ORDER_MAX = 4;     // sayt bitta buyurtmada 4 tadan ortiq chipta bermaydi
+    var MAX_GAP = 2;
+
+    function kindOf(text) {
+      var t = String(text || '').toLowerCase();
+      if (t.indexOf('плацкарт') === 0 || t.indexOf('plaskart') === 0 || t.indexOf('platskart') === 0) return 'plaskart';
+      if (t.indexOf('купе') === 0 || t.indexOf('kupe') === 0 || t.indexOf('coupe') === 0) return 'kupe';
+      return null;
+    }
+
+    function intList(a) {
+      var out = [], seen = {};
+      for (var i = 0; i < (a || []).length; i++) {
+        var n = parseInt(a[i], 10);
+        if (isNaN(n)) return null;
+        if (!seen[n]) { seen[n] = 1; out.push(n); }
+      }
+      return out.sort(function (x, y) { return x - y; });
+    }
+
+    // Free non-side seats. [] when the layout cannot be proven (fail closed).
+    function mainSeats(car, kind) {
+      var total = ((car.schema || {}).seatsCount) || 0;
+      var places = intList(car.places);
+      if (!places) return [];
+      var d = car.seatDetail || {};
+      var known = d.down != null && d.up != null;
+      var bound;
+      if (kind === 'kupe') bound = places.length ? places[places.length - 1] : 0;
+      else if (total && total % 6 === 0) bound = total * 2 / 3;
+      else return [];
+      var main = places.filter(function (p) { return p > 0 && p <= bound; });
+      if (!known) return (kind === 'kupe' || total === 54) ? main : [];
+      var down = main.filter(function (p) { return p % 2; }).length;
+      if (down !== d.down || main.length - down !== d.up) return [];
+      if (kind === 'plaskart') {
+        var side = places.filter(function (p) { return p > bound; });
+        var sd = side.filter(function (p) { return p % 2; }).length;
+        if (sd !== (d.lateralDn || 0) || side.length - sd !== (d.lateralUp || 0)) return [];
+      }
+      return main;
+    }
+
+    function sideSeats(car, kind) {
+      if (kind !== 'plaskart') return [];
+      var total = ((car.schema || {}).seatsCount) || 0;
+      var places = intList(car.places);
+      if (!places || !(total && total % 6 === 0)) return [];
+      var bound = total * 2 / 3;
+      var side = places.filter(function (p) { return p > bound; });
+      var d = car.seatDetail || {};
+      if (d.lateralDn != null && d.lateralUp != null) {
+        var sd = side.filter(function (p) { return p % 2; }).length;
+        if (sd !== (d.lateralDn || 0) || side.length - sd !== (d.lateralUp || 0)) return [];
+      }
+      return side;
+    }
+
+    function compartment(s) { return Math.floor((s - 1) / 4); }
+
+    function spread(win) {
+      var comps = {}, list = [];
+      win.forEach(function (s) { var c = compartment(s); if (!comps[c]) { comps[c] = 1; list.push(c); } });
+      list.sort(function (a, b) { return a - b; });
+      var odd = win.filter(function (s) { return s % 2; }).length;
+      var need = Math.max(Math.ceil(win.length / 4), Math.ceil(odd / 2), Math.ceil((win.length - odd) / 2));
+      return [list.length, need, list[list.length - 1] - list[0] + 1 - list.length];
+    }
+
+    function isTogether(win) { var s = spread(win); return s[0] === s[1] && s[2] <= MAX_GAP; }
+
+    function serviceOf(grp, car) { return ((car.schema || {}).service) || ((grp.services || {}).type) || ''; }
+
+    function groups(train, kinds, fn) {
+      (train.carGroup || []).forEach(function (grp) {
+        var kind = kindOf(grp.type || grp.typeShow || '');
+        if (!kind || kinds.indexOf(kind) < 0) return;
+        if (grp.occupancyType != null && grp.occupancyType !== 'GENERAL') return;
+        (grp.cars || []).forEach(function (car) {
+          var service = serviceOf(grp, car);
+          if (service) fn(kind, car, service);
+        });
+      });
+    }
+
+    function pick(kind, car, win, level, service) {
+      return { kind: kind, car: String(car.number), seats: win, level: level, carType: KINDS[kind], service: service,
+               total: ((car.schema || {}).seatsCount) || 0 };
+    }
+
+    // Lower (odd) / upper (even) / bokovoy candidates for one berth tier.
+    function tierPicks(train, kinds, count, together, tier) {
+      var found = [];
+      groups(train, kinds, function (kind, car, service) {
+        var pool, level;
+        if (tier === 'bokovoy') { pool = sideSeats(car, kind); level = ''; }
+        else {
+          var main = mainSeats(car, kind);
+          if (tier === 'lower') { pool = main.filter(function (s) { return s % 2; }); level = 'lower'; }
+          else { pool = main.filter(function (s) { return !(s % 2); }); level = 'upper'; }
+        }
+        for (var i = 0; i + count <= pool.length; i++) {
+          var win = pool.slice(i, i + count);
+          if (together) {
+            if (tier === 'bokovoy') {
+              var cs = {}; win.forEach(function (s) { cs[compartment(s)] = 1; });
+              if (Object.keys(cs).length !== 1) continue;
+            } else if (!isTogether(win)) continue;
+          }
+          found.push({ key: [kinds.indexOf(kind), win[win.length - 1] - win[0], win[0]], p: pick(kind, car, win, level, service) });
+        }
+      });
+      return sortPicks(found);
+    }
+
+    // Main (non-side) seats; at least lowerNeeded of them lower.
+    function candidates(train, kinds, count, lowerNeeded, together) {
+      var found = [];
+      groups(train, kinds, function (kind, car, service) {
+        var main = mainSeats(car, kind);
+        var pools = [['', main], ['lower', main.filter(function (s) { return s % 2; })],
+                     ['upper', main.filter(function (s) { return !(s % 2); })]];
+        var seen = {};
+        pools.forEach(function (pl) {
+          var level = pl[0], pool = pl[1];
+          for (var i = 0; i + count <= pool.length; i++) {
+            var win = pool.slice(i, i + count), key = win.join(',');
+            var lows = win.filter(function (s) { return s % 2; }).length;
+            if (seen[key] || lows < lowerNeeded) continue;
+            if (together && !isTogether(win)) continue;
+            seen[key] = 1;
+            var sp = spread(win);
+            found.push({ key: [kinds.indexOf(kind), sp[0] - sp[1], sp[2], -lows, win[win.length - 1] - win[0], win[0]],
+                         p: pick(kind, car, win, level, service) });
+          }
+        });
+      });
+      return sortPicks(found);
+    }
+
+    function sortPicks(found) {
+      found.sort(function (a, b) {
+        for (var i = 0; i < a.key.length; i++) if (a.key[i] !== b.key[i]) return a.key[i] - b.key[i];
+        return 0;
+      });
+      return found.map(function (f) { return f.p; });
+    }
+
+    // Which seats to try for this watch, best first.
+    function choose(seatMap, w) {
+      var n = w.people.length, kinds = w.kinds;
+      var lowFlags = (w.lowerFor || []).length;
+      var out;
+      if (w.berth === 'lower') out = candidates(seatMap, kinds, n, n, w.together);
+      else if (w.berth === 'upper') out = tierPicks(seatMap, kinds, n, w.together, 'upper');
+      else out = candidates(seatMap, kinds, n, lowFlags, w.together);
+      if (!out.length && w.bokovoy && kinds.indexOf('plaskart') >= 0 && w.berth !== 'lower')
+        out = tierPicks(seatMap, ['plaskart'], n, w.together, 'bokovoy');
+      return out;
+    }
+
+    // Passengers in seat order; those who need a lower berth get odd seats.
+    function assign(people, seats) {
+      var need = people.filter(function (p) { return p.lower; });
+      var rest = people.filter(function (p) { return !p.lower; });
+      var slots = {};
+      seats.forEach(function (s) { if (s % 2 && need.length) slots[s] = need.shift(); });
+      if (need.length) throw new Error('pastki joy yetmaydi');
+      seats.forEach(function (s) { if (!slots[s]) slots[s] = rest.shift(); });
+      return seats.map(function (s) { return slots[s]; });
+    }
+
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+
+    // 'DD.MM.YYYY HH:mm' or ISO -> ['YYYY-MM-DD', 'HH:mm:ss']
+    function splitDate(s) {
+      s = String(s || '');
+      var tm = '00:00:00', m = s.match(/(\d{2}:\d{2}(:\d{2})?)/);
+      if (m) { tm = m[1]; if (tm.length === 5) tm += ':00'; }
+      var iso = s.match(/(\d{4})-(\d{2})-(\d{2})/);
+      if (iso) return [iso[0], tm];
+      var dmy = s.match(/(\d{2})\.(\d{2})\.(\d{4})/);
+      if (dmy) return [dmy[3] + '-' + dmy[2] + '-' + dmy[1], tm];
+      return [s, tm];
+    }
+
+    function ageOn(birth, date) {
+      var m = String(birth || '').match(/(\d{2})\.(\d{2})\.(\d{4})/);
+      if (!m) return null;
+      var d = +m[1], mo = +m[2], y = +m[3];
+      var p = date.split('-'), ty = +p[0], tm = +p[1], td = +p[2];
+      return ty - y - ((tm < mo || (tm === mo && td < d)) ? 1 : 0);
+    }
+
+    function ticket(fr, date) {
+      var disc = fr.discount || null, names = (disc && disc.names) || {};
+      var last = String(names.lastName || fr.lastname || '').trim();
+      var first = String(names.firstName || fr.firstname || '').trim();
+      var mid = String(names.middleName || fr.midname || '').trim();
+      var bd = fr.birthDay || '', m = String(bd).match(/(\d{2})\.(\d{2})\.(\d{4})/);
+      var age = ageOn(bd, date), mode = 'FULL';
+      if (disc) mode = 'DISCOUNTED';
+      else if (age != null && age >= 5 && age < 10) mode = 'CHILD';
+      return {
+        passengerInfo: {
+          fullName: [last, first].concat(mid ? [mid] : []).join('='),
+          documentId: fr.doc, documentType: fr.docType || 'ПУ',
+          gender: (fr.sex === 'F' || fr.sex === 'Ж') ? 'FEMALE' : 'MALE',
+          citizenship: fr.citizenship || 'UZB',
+          birthday: m ? (m[3] + '-' + m[2] + '-' + m[1]) : bd,
+          regionId: '03', discountType: (disc && disc.type) || 'REGULAR',
+          referenceDocument: disc ? disc.pinfl : null, prefix: null, tariffCode: null, child: null
+        },
+        pricingMode: mode, hasPatronymics: !!mid
+      };
+    }
+
+    function reserveBody(o) {
+      var dep = splitDate(o.train.departureDate), arr = splitDate(o.train.arrivalDate);
+      var s = o.pick.seats, req = { seatsRange: s[0] + '-' + s[s.length - 1] };
+      if (o.pick.level === 'lower') req.seatsBottom = s.length;
+      else if (o.pick.level === 'upper') req.seatsTop = s.length;
+      return {
+        channel: 'WEB', orderKind: 'RETAIL', paymentMode: 'CARD',
+        groupType: 'INDIVIDUALS', orderType: 'INDIVIDUAL',
+        providerType: o.train.providerType || 'EXPRESS', documentMode: 'NAMED',
+        subItems: [{
+          trainInfo: { trainNumber: o.train.number, carNumber: o.pick.car, carType: o.pick.carType,
+                       serviceClass: o.pick.service, directionSequence: 1, brand: o.train.brand },
+          departure: { code: o.dep.code, name: o.dep.name, date: dep[0], time: dep[1] },
+          arrival: { code: o.arv.code, name: o.arv.name, date: arr[0], time: arr[1] },
+          hasInsurance: false, hasCateringOrder: null, hasGreenTicket: false,
+          reserveSeatRequirements: req,
+          tickets: o.people.map(function (p) { return ticket(p, o.date); })
+        }],
+        webCustomer: o.customer
+      };
+    }
+
+    // Prefilter on trains/list: keep trains that may have enough seats of a wanted kind.
+    function trainOk(tr, w, n) {
+      if ((tr.providerType || 'EXPRESS') !== 'EXPRESS') return false;
+      if (w.train && String(w.train).trim() && String(tr.number || '').indexOf(String(w.train).trim()) < 0) return false;
+      var t = splitDate(tr.departureDate)[1].slice(0, 5);
+      if (w.timeFrom && t < w.timeFrom) return false;
+      if (w.timeTo && t > w.timeTo) return false;
+      var cars = tr.cars || [];
+      if (!cars.length) return true;
+      return cars.some(function (c) {
+        var k = kindOf(c.type || '');
+        if (!k || w.kinds.indexOf(k) < 0) return false;
+        return c.freeSeats == null || c.freeSeats >= n;
+      });
+    }
+
+    function berthLabel(seats, total, kind) {
+      var bound = (kind === 'plaskart' && total && total % 6 === 0) ? total * 2 / 3 : 1e9;
+      var side = seats.some(function (s) { return s > bound; });
+      var allOdd = seats.every(function (s) { return s % 2; }), allEven = seats.every(function (s) { return !(s % 2); });
+      return (allOdd ? 'pastki' : allEven ? 'yuqori' : 'pastki+yuqori') + (side ? ', bokovoy' : '');
+    }
+
+    function chunks(a, n) { var out = []; for (var i = 0; i < a.length; i += n) out.push(a.slice(i, i + n)); return out; }
+
+    return { KINDS: KINDS, KIND_LABEL: KIND_LABEL, ORDER_MAX: ORDER_MAX, kindOf: kindOf, mainSeats: mainSeats,
+             sideSeats: sideSeats, candidates: candidates, tierPicks: tierPicks, choose: choose, assign: assign,
+             isTogether: isTogether, splitDate: splitDate, ageOn: ageOn, ticket: ticket, reserveBody: reserveBody,
+             trainOk: trainOk, berthLabel: berthLabel, chunks: chunks, pad: pad };
+  })();
+
+  if (typeof module === 'object' && module.exports) { module.exports = L; return; }
+  if (!root || !root.document) return;
+  if (root.__uzb) { try { root.__uzb.attach(); } catch (e) {} return; }
+
+  /* ===================== 2. Holat va saqlash ===================== */
+  var W = root, D = root.document;
+  var A = W.UzBron || webBridge();
+
+  // Firefox/Chrome'da (ilovasiz) ishlaganda: signal, bildirishnoma va ekranni yoqiq tutish brauzerning o'zida.
+  function webBridge() {
+    var ctx = null, alarmT = null, wake = null, wantWake = false;
+    function audio() {
+      try { ctx = ctx || new (W.AudioContext || W.webkitAudioContext)(); if (ctx.state === 'suspended') ctx.resume(); } catch (e) {}
+      return ctx;
+    }
+    // Ovoz faqat foydalanuvchi bir marta bosgandan keyin ruxsat etiladi: birinchi bosishda tayyorlab qo'yamiz.
+    try { D.addEventListener('pointerdown', audio, { capture: true }); } catch (e) {}
+    function beep(c, t, vol) {
+      var o = c.createOscillator(), g = c.createGain();
+      o.type = 'square'; o.frequency.value = 880; o.connect(g); g.connect(c.destination);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.02);
+      g.gain.setValueAtTime(vol, t + 0.25); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+      o.start(t); o.stop(t + 0.32);
+    }
+    function ring() {
+      stop();
+      var c = audio(); if (!c) return;
+      var started = now();
+      (function burst() {
+        if (now() - started > 90 * 1000) { stop(); return; }
+        var vol = Math.min(1, 0.3 + (now() - started) / 30000 * 0.7);   // 30% dan 100% gacha sekin
+        var t = c.currentTime;
+        for (var i = 0; i < 4; i++) beep(c, t + i * 0.4, vol);
+        try { W.navigator.vibrate && W.navigator.vibrate([400, 200, 400, 200, 800]); } catch (e) {}
+        alarmT = setTimeout(burst, 2600);
+      })();
+    }
+    function stop() { clearTimeout(alarmT); alarmT = null; }
+    async function lock() {
+      if (!wantWake || !W.navigator.wakeLock || D.visibilityState !== 'visible') return;
+      try { wake = await W.navigator.wakeLock.request('screen'); } catch (e) {}
+    }
+    try { D.addEventListener('visibilitychange', lock); } catch (e) {}
+    return {
+      notify: function (title, text, loud) {
+        try {
+          if (W.Notification && W.Notification.permission === 'granted') new W.Notification(title, { body: text, requireInteraction: !!loud, tag: 'uzbron' });
+        } catch (e) {}
+        if (loud) ring();
+      },
+      stopAlarm: stop,
+      watching: function () {},
+      keepScreenOn: function (on) {
+        wantWake = !!on;
+        if (on && !wake) lock();
+        if (!on && wake) { try { wake.release(); } catch (e) {} wake = null; }
+      },
+      batterySettings: function () {
+        toast('Telefon sozlamalarida Firefox uchun "Batareya tejash"ni "Cheklovsiz" qiling.');
+      },
+      batteryFree: function () { return true; },
+      toast: function (m) { toast(m); },
+      version: function () { return '1.1.0 (brauzer)'; },
+      web: true,
+      askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
+      unlockAudio: audio
+    };
+  }
+  function toast(m) {
+    try {
+      var d = D.createElement('div');
+      d.textContent = m;
+      d.style.cssText = 'position:fixed;left:12px;right:12px;bottom:70px;z-index:2147483647;background:#14211c;color:#fff;padding:12px 14px;border-radius:10px;font:15px system-ui;box-shadow:0 4px 14px rgba(0,0,0,.3)';
+      D.documentElement.appendChild(d);
+      setTimeout(function () { d.remove(); }, 4500);
+    } catch (e) {}
+  }
+  var K = { watches: 'uzb_watches_v1', people: 'uzb_people_v1', cfg: 'uzb_cfg_v1', log: 'uzb_log_v1', run: 'uzb_run_v1', friends: 'uzb_friend_names_v1',
+            pending: 'uzb_pending_v1', leader: 'uzb_leader_v1', lock: 'uzb_booklock_v1' };
+  var STATIONS = [['2900000', 'Toshkent'], ['2900970', 'Nukus'], ['2900700', 'Samarqand'], ['2900800', 'Buxoro'],
+    ['2900172', 'Xiva'], ['2900750', 'Qarshi'], ['2900930', 'Navoiy'], ['2900720', 'Jizzax'], ['2900255', 'Termiz'],
+    ['2900680', 'Andijon'], ['2900940', 'Namangan'], ['2900880', "Qo'qon"], ['2900920', "Marg'ilon"], ['2900796', 'Shahrisabz']];
+  var DISCOUNTS = [['', "Chegirmasiz"], ['STUDENT', 'Talaba'], ['PENSIONER', 'Pensioner'], ['DISABLED', 'Nogironligi bor'],
+    ['ELDERLY_ALONE', "Yolg'iz keksa"], ['ELDERLY_ALONE_CARER', "Yolg'iz keksa hamrohi"]];
+  var CFG_DEF = { interval: 60, phone: '', tgToken: '', tgChat: '', screenOn: true };
+
+  function load(k, def) { try { var v = JSON.parse(localStorage.getItem(k)); return v == null ? def : v; } catch (e) { return def; } }
+  function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  var cfg = Object.assign({}, CFG_DEF, load(K.cfg, {}));
+  var watches = load(K.watches, []);
+  var people = load(K.people, {});          // friendId -> {discount, pinfl, lower}
+  var friendNames = load(K.friends, {});    // friendId -> "Familiya Ism" (faqat ko'rsatish uchun)
+  var logs = load(K.log, []);
+  var running = !!load(K.run, false);
+  var friendsCache = { at: 0, map: null };  // to'liq ma'lumot faqat xotirada
+  var st = { lastTick: 0, nextAt: 0, blockedUntil: 0, authLost: false, busy: false, msg: '', checks: 0, discCache: {} };
+
+  function saveAll() { save(K.watches, watches); save(K.people, people); save(K.cfg, cfg); save(K.friends, friendNames); }
+  function now() { return Date.now(); }
+  function hhmm(t) { var d = new Date(t); return L.pad(d.getHours()) + ':' + L.pad(d.getMinutes()); }
+  function todayIso() { var d = new Date(); return d.getFullYear() + '-' + L.pad(d.getMonth() + 1) + '-' + L.pad(d.getDate()); }
+  function dmy(iso) { var p = String(iso).split('-'); return p.length === 3 ? p[2] + '.' + p[1] : iso; }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function uid() { return Math.random().toString(36).slice(2, 9); }
+
+  function log(msg, kind) {
+    logs.unshift({ t: now(), m: String(msg).slice(0, 300), k: kind || '' });
+    if (logs.length > 150) logs.length = 150;
+    save(K.log, logs);
+    try { console.log('[UzBron]', msg); } catch (e) {}
+    if (ui && ui.open && ui.view === 'log') render();
+  }
+
+  /* ===================== 3. Sayt bilan aloqa ===================== */
+  function cookie(n) { var m = D.cookie.match(new RegExp('(?:^|; )' + n + '=([^;]+)')); return m ? decodeURIComponent(m[1]) : null; }
+  function payload(t) { try { return JSON.parse(decodeURIComponent(escape(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))))); } catch (e) { return null; } }
+  function isJwt(v) { return typeof v === 'string' && v.split('.').length === 3 && v.length > 80 && !!payload(v); }
+
+  // The site's own sign-in token (the site keeps it in its storage after the user signs in).
+  function token() {
+    var stores = [W.sessionStorage, W.localStorage], best = null;
+    for (var s = 0; s < stores.length; s++) {
+      try {
+        var st0 = stores[s];
+        var direct = st0.getItem('token');
+        if (isJwt(direct)) return direct;
+        for (var i = 0; i < st0.length; i++) {
+          var k = st0.key(i);
+          if (!k || /refresh|uzb_/i.test(k)) continue;
+          var v = st0.getItem(k);
+          if (isJwt(v)) best = best || v;
+        }
+      } catch (e) {}
+    }
+    return best;
+  }
+  function account() {
+    var t = token(); if (!t) return null;
+    var p = payload(t) || {};
+    if (p.exp && p.exp * 1000 < now()) return null;
+    var phone = String(p.username || p.phone || p.phoneNumber || cfg.phone || p.sub || '').replace(/\D/g, '');
+    if (phone.length === 9) phone = '998' + phone;
+    return { token: t, id: p.id || p.userId || p.sub || '', phone: phone, exp: p.exp || 0 };
+  }
+
+  var lastCall = 0;
+  async function api(method, path, body) {
+    var gap = (st.fast ? 300 : 1200) - (now() - lastCall);   // odatda kamida 1.2 s; band qilishda 0.3 s
+    if (gap > 0) await sleep(gap);
+    lastCall = now();
+    var x = cookie('XSRF-TOKEN');
+    if (!x) {
+      try { await fetch('/api/v1/csrf-token', { credentials: 'include' }); } catch (e) {}
+      x = cookie('XSRF-TOKEN') || '';
+    }
+    // Saytning o'z sahifalari yuboradigan sarlavhalarning aynan o'zi.
+    var h = { 'Content-Type': 'application/json', Accept: 'application/json', 'device-type': 'BROWSER', 'Accept-Language': 'uz' };
+    var acc = account();
+    if (acc) h.Authorization = 'Bearer ' + acc.token;
+    var r = await send();
+    // Sayt 403 ni eskirgan CSRF belgisi uchun ham beradi va o'zi bir marta yangilab qayta yuboradi.
+    // Biz ham shunday qilamiz; ikkinchi marta ham 403 bo'lsa, bu cheklov.
+    if (r.status === 403 && !/reserve/.test(path)) {
+      try { await fetch('/api/v1/csrf-token', { credentials: 'include' }); } catch (e) {}
+      r = await send();
+    }
+    var text = '', json = null;
+    try { text = await r.text(); json = text ? JSON.parse(text) : null; } catch (e) {}
+    if (r.status === 403 || r.status === 429) limited(r.status);
+    if (r.status === 401) authLost();
+    if (r.status === 424) techBreak();
+    return { status: r.status, json: json, text: text };
+
+    function send() {
+      var hh = Object.assign({}, h, { 'X-XSRF-TOKEN': cookie('XSRF-TOKEN') || x });
+      return fetch(path, { method: method, credentials: 'include', headers: hh, body: body == null ? undefined : JSON.stringify(body) });
+    }
+  }
+
+  function techBreak() {
+    if (st.blockedUntil > now()) return;
+    st.blockedUntil = now() + 10 * 60 * 1000;
+    log('Saytda texnik tanaffus. 10 daqiqadan keyin davom etaman.', 'err');
+  }
+
+  function limited(code) {
+    if (st.blockedUntil > now()) return;
+    st.blockedUntil = now() + 15 * 60 * 1000;
+    log('Sayt so\'rovlarni cheklayapti (HTTP ' + code + '). 15 daqiqa hech narsa yubormayman.', 'err');
+    alertUser('Sayt cheklov qo\'ydi', 'eticket HTTP ' + code + ' qaytardi. Kuzatuv 15 daqiqaga to\'xtadi, keyin o\'zi davom etadi.', false);
+  }
+  function authLost() {
+    if (st.authLost) return;
+    st.authLost = true;
+    log('Sayt sessiyasi tugadi. Kuzatuv davom etadi; bilet chiqsa, sizni chaqiraman.');
+  }
+
+  async function trainsList(date, dep, arv) {
+    var r = await api('POST', '/api/v3/handbook/trains/list', {
+      directions: { forward: { date: date, depStationCode: dep, arvStationCode: arv } }, routeType: 'INTERCITY' });
+    if (r.status !== 200) throw new Error('trains/list HTTP ' + r.status);
+    var f = (((r.json || {}).data || {}).directions || {}).forward || {};
+    return f.trains || f.list || [];
+  }
+  async function seatMap(date, dep, arv, number) {
+    var r = await api('POST', '/api/v1/handbook/trains', { depDate: date, depStationCode: dep, arvStationCode: arv, trainNumber: number, trainId: null });
+    if (r.status !== 200) throw new Error('seat-map HTTP ' + r.status);
+    return ((r.json || {}).data || {}).train || {};
+  }
+  async function stationSearch(name) {
+    var r = await api('POST', '/api/v1/handbook/stations/list', { name: name });
+    if (r.status !== 200) return [];
+    return ((((r.json || {}).data || {}).stations) || []).map(function (s) { return { code: s.code, name: s.name }; });
+  }
+  async function friends(force) {
+    if (!force && friendsCache.map && now() - friendsCache.at < 10 * 60 * 1000) return friendsCache.map;
+    var acc = account(); if (!acc) throw new Error('saytga kirilmagan');
+    var r = await api('POST', '/api/v1/users/friend/list', { userId: acc.id });
+    if (r.status !== 200) throw new Error('friend/list HTTP ' + r.status);
+    var map = {};
+    (Array.isArray(r.json) ? r.json : []).forEach(function (f) {
+      var id = f.id || f.friendId; if (!id) return;
+      map[id] = f;
+      friendNames[id] = [f.lastname, f.firstname].filter(Boolean).join(' ');
+    });
+    friendsCache = { at: now(), map: map };
+    save(K.friends, friendNames);
+    return map;
+  }
+  async function checkDiscount(fr, extra, w, date, brand) {
+    var key = [fr.id || fr.friendId, extra.discount, extra.pinfl, date, w.dep.code, w.arv.code, brand].join('|');
+    var hit = st.discCache[key];
+    if (hit && hit.until > now()) return hit;
+    var p = date.split('-');
+    var r = await api('POST', '/api/v2/privileged-users/check', {
+      departureStationCode: w.dep.code, arrivalStationCode: w.arv.code, pinfl: extra.pinfl, discountType: extra.discount,
+      provider: 'EXPRESS', vendorType: (brand === 'Afrosiyob' || brand === 'Jaloliddin Manguberdi') ? 'Afrosiyob' : 'Default',
+      salesChannel: 'ORDER_WEB', departureDate: p[2] + '.' + p[1] + '.' + p[0], docId: fr.doc, birthday: fr.birthDay || '',
+      gender: (fr.sex === 'F' || fr.sex === 'Ж') ? 'Female' : 'Male' });
+    if (r.status >= 500 || r.status === 401 || r.status === 403 || r.status === 429 || r.status === 408)
+      throw new Error('chegirma tekshiruvi HTTP ' + r.status);
+    var res;
+    if (r.status === 200) res = { ok: true, names: ((r.json || {}).data) || {}, msg: '' };
+    else {
+      var msg = 'HTTP ' + r.status;
+      try { var m = r.json.error[0].message; msg = m.uz || m.ru || msg; } catch (e) {}
+      res = { ok: false, names: {}, msg: msg };
+    }
+    res.until = now() + (res.ok ? 30 : 360) * 60 * 1000;
+    st.discCache[key] = res;
+    return res;
+  }
+  function refusalText(j, text, status) {
+    var msg = '';
+    if (j && typeof j === 'object') {
+      msg = j.message || j.error || '';
+      if (Array.isArray(msg)) { try { msg = msg[0].message; } catch (e) { msg = ''; } }
+      if (msg && typeof msg === 'object') msg = msg.uz || msg.ru || msg.en || '';
+    }
+    return String(msg || text || ('HTTP ' + status)).slice(0, 200);
+  }
+  async function reserve(body) {
+    var r;
+    try { r = await api('POST', '/api/v3/universal-orders/reserve', body); }
+    catch (e) { return { unknown: 'tarmoq xatosi: ' + e.message }; }
+    if (r.status === 200) {
+      var oid = r.json && r.json.response;
+      if (typeof oid === 'string' && oid) return { oid: oid };
+      return { unknown: '200, lekin buyurtma raqami yo\'q' };
+    }
+    var msg = refusalText(r.json, r.text, r.status);
+    if (r.status >= 500 || r.status === 408) return { unknown: 'HTTP ' + r.status + ': ' + msg };
+    return { refused: msg, code: r.status };
+  }
+  async function cancelOrder(oid, acc) {
+    try {
+      var r = await api('POST', '/api/v3/universal-orders/cancel', { orderId: oid, webCustomer: customer(acc), cashierOperator: null });
+      return r.status === 200;
+    } catch (e) { return false; }
+  }
+  async function lifecycle(oid, acc) {
+    var r = await api('POST', '/api/v3/universal-orders/get-snapshot', { orderId: oid, userId: acc.id });
+    if (r.status !== 200) return '';
+    var d = (r.json || {}).response;
+    return (d && d.orderId === oid) ? String(d.lifecycle || '') : '';
+  }
+  function customer(acc) { return { id: acc.id, username: acc.phone, ip: 'eticket.uzrailpass.uz' }; }
+
+  /* Diagnostika: saytning o'z so'rovlari holatini kuzatish (faqat manzil va holat kodi; tana o'qilmaydi). */
+  var diag = { xhr: [] };
+  function noteXhr(path, status, why) {
+    path = String(path || '').replace(/^https?:\/\/[^/]+/, '').split('?')[0];
+    if (path.indexOf('/api/') !== 0) return;
+    diag.xhr.unshift(hhmm(now()) + ' ' + status + ' ' + path);
+    if (diag.xhr.length > 15) diag.xhr.length = 15;
+    if (/\/auth\/(login|register|verify)/.test(path)) {
+      var hasCap = false; try { hasCap = !!W.sessionStorage.getItem('captcha'); } catch (e) {}
+      log('Saytga kirish so\'rovi: HTTP ' + status + (status === 0 ? ' (so\'rov yuborilmadi yoki to\'xtatildi)' : '') +
+          (status !== 200 ? ' · robot tekshiruvi belgisi: ' + (hasCap ? 'bor' : 'YO\'Q') : '') + (why ? ' · javob: ' + why : ''), status === 200 ? 'ok' : 'err');
+      setTimeout(function () { if (ui && ui.open) render(); }, 800);
+    }
+  }
+  (function watchSite() {
+    try {
+      var X = W.XMLHttpRequest && W.XMLHttpRequest.prototype;
+      if (!X || X.__uzb) return;
+      X.__uzb = true;
+      var open0 = X.open, send0 = X.send;
+      X.open = function (m, u) { this.__uzbUrl = u; return open0.apply(this, arguments); };
+      X.send = function () {
+        var x = this;
+        try { x.addEventListener('loadend', function () {
+          var why = '';
+          // Faqat kirish xatosi matni (unda token bo'lmaydi). Muvaffaqiyatli javob o'qilmaydi.
+          if (x.status !== 200 && /\/auth\//.test(String(x.__uzbUrl))) {
+            try {
+              var r = x.response; if (r && typeof r === 'object') r = JSON.stringify(r);
+              why = String(r || x.responseText || '').replace(/eyJ[\w.-]+/g, '…').slice(0, 220);
+            } catch (e) {}
+          }
+          noteXhr(x.__uzbUrl, x.status, why);
+        }); } catch (e) {}
+        return send0.apply(this, arguments);
+      };
+    } catch (e) {}
+    try {
+      W.addEventListener('error', function (e) { log('Sahifa xatosi: ' + (e.message || '') + ' ' + String(e.filename || '').split('/').pop() + ':' + (e.lineno || ''), 'err'); });
+    } catch (e) {}
+  })();
+  function diagText() {
+    var keys = function (s) { try { var a = []; for (var i = 0; i < s.length; i++) a.push(s.key(i)); return a.filter(function (k) { return !/^uzb_/.test(k); }).join(', ') || '-'; } catch (e) { return 'o\'qib bo\'lmadi'; } };
+    var t = token(), p = t ? payload(t) : null;
+    return [
+      'Sahifa: ' + W.location.pathname,
+      'Internet (navigator.onLine): ' + (W.navigator.onLine ? 'bor' : 'YO\'Q'),
+      'Kirish belgisi (token): ' + (t ? 'topildi' + (p && p.exp ? ', ' + hhmm(p.exp * 1000) + ' gacha' : '') + (p && p.exp && p.exp * 1000 < now() ? ' (ESKIRGAN)' : '') : 'topilmadi'),
+      'Telefon soati: ' + new Date().toLocaleString(),
+      'sessionStorage: ' + keys(W.sessionStorage),
+      'localStorage: ' + keys(W.localStorage),
+      'Cookie nomlari: ' + (D.cookie.split(';').map(function (c) { return c.split('=')[0].trim(); }).filter(Boolean).join(', ') || '-'),
+      'Brauzer: ' + String(W.navigator.userAgent).replace(/^Mozilla\/5\.0 /, '').slice(0, 140),
+      'Saytning oxirgi so\'rovlari:'
+    ].concat(diag.xhr.length ? diag.xhr : ['(hali yo\'q)']).join('\n');
+  }
+
+  /* ===================== 4. Kuzatuv dvigateli ===================== */
+  function alertUser(title, text, loud) {
+    try { A.notify(title, text, !!loud); } catch (e) {}
+    if (cfg.tgToken && cfg.tgChat) {
+      try {
+        fetch('https://api.telegram.org/bot' + encodeURIComponent(cfg.tgToken) + '/sendMessage', {
+          method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'chat_id=' + encodeURIComponent(cfg.tgChat) + '&text=' + encodeURIComponent(title + '\n' + text) });
+      } catch (e) {}
+    }
+  }
+
+  function activeWatches() { return watches.filter(function (w) { return w.status === 'active'; }); }
+  function liveDates(w) { var t = todayIso(); return (w.dates || []).filter(function (d) { return d >= t; }).sort(); }
+
+  function setStatus(w, status, note) {
+    w.status = status; w.note = note || ''; w.changed = now();
+    saveAll();
+  }
+
+  async function tick() {
+    if (!running || st.busy) return;
+    if (st.blockedUntil > now()) { st.msg = 'Sayt cheklovi: ' + hhmm(st.blockedUntil) + ' gacha kutyapman'; return; }
+    if (!leader()) { st.msg = 'Kuzatuv boshqa varaqda ishlayapti'; return; }
+    // Qidirish uchun saytga kirish shart emas. Kirish faqat band qilishda kerak.
+    var acc = account();
+    if (st.authLost && acc) { st.authLost = false; log('Saytga kirilgan, davom etyapman.', 'ok'); }
+    st.busy = true;
+    try {
+      if (acc) await followHeld(acc);
+      // Har bir yo'nalish+sana uchun bitta qidiruv, kuzatuvlar o'rtasida bo'lishiladi.
+      var routes = {};
+      activeWatches().forEach(function (w) {
+        var ds = liveDates(w);
+        if (!ds.length) { setStatus(w, 'paused', 'Sanalar o\'tib ketdi'); return; }
+        ds.forEach(function (d) { var k = w.dep.code + '|' + w.arv.code + '|' + d; (routes[k] = routes[k] || []).push(w); });
+      });
+      var keys = Object.keys(routes);
+      for (var i = 0; i < keys.length; i++) {
+        if (!running || st.blockedUntil > now()) break;
+        var p = keys[i].split('|'), date = p[2], trains;
+        try { trains = await trainsList(date, p[0], p[1]); }
+        catch (e) { log(dmy(date) + ': ' + e.message, 'err'); continue; }
+        st.checks++;
+        var ws = routes[keys[i]];
+        for (var j = 0; j < ws.length; j++) {
+          if (ws[j].status !== 'active') continue;
+          try { await tryDate(ws[j], date, trains, acc); }
+          catch (e) { log(ws[j].name + ' ' + dmy(date) + ': ' + e.message, 'err'); }
+        }
+      }
+      st.msg = keys.length ? ('Oxirgi tekshiruv ' + hhmm(now()) + ' · ' + keys.length + ' ta sana') : 'Faol kuzatuv yo\'q';
+    } finally {
+      st.busy = false; st.lastTick = now();
+      pushStatus();
+      if (ui.open && ui.view === 'home') render();
+    }
+  }
+
+  async function followHeld(acc) {
+    var held = watches.filter(function (w) { return w.status === 'held'; });
+    for (var i = 0; i < held.length; i++) {
+      var w = held[i], orders = w.orders || [], states = [];
+      for (var j = 0; j < orders.length; j++) {
+        var s = '';
+        try { s = await lifecycle(orders[j].oid, acc); } catch (e) {}
+        states.push(s);
+      }
+      if (states.length && states.every(function (s) { return s === 'COMPLETED'; })) {
+        setStatus(w, 'done', 'To\'landi ✔');
+        log(w.name + ': to\'lov qilindi, bilet olindi.', 'ok');
+        alertUser('Bilet olindi', w.name + ': to\'lov qabul qilindi.', false);
+      } else if (states.some(function (s) { return s === 'CANCELLED' || s === 'FAILED'; }) ||
+                 orders.every(function (o) { return o.until + 3 * 60 * 1000 < now(); }) && !states.some(function (s) { return s === 'COMPLETED'; })) {
+        w.orders = [];
+        if (w.autoResume) { setStatus(w, 'active', 'Bron muddati tugadi, qayta qidiryapman'); log(w.name + ': bron to\'lanmadi, qayta qidiruvga qaytdi.'); }
+        else { setStatus(w, 'paused', 'Bron to\'lanmay qoldi'); log(w.name + ': bron to\'lanmay qoldi, kuzatuv to\'xtatildi.'); }
+      }
+    }
+  }
+
+  async function buildPeople(w, date, tr) {
+    var map = await friends(false), out = [];
+    for (var i = 0; i < w.people.length; i++) {
+      var id = w.people[i], fr = map[id];
+      if (!fr) { map = await friends(true); fr = map[id]; }
+      if (!fr) { setStatus(w, 'paused', 'Yo\'lovchi topilmadi: ' + (friendNames[id] || id)); return null; }
+      var extra = people[id] || {}, item = Object.assign({}, fr, { lower: (w.lowerFor || []).indexOf(id) >= 0, discount: null });
+      if (extra.discount) {
+        if (!/^\d{14}$/.test(extra.pinfl || '')) { setStatus(w, 'paused', (friendNames[id] || '') + ': chegirma uchun JSHSHIR (14 raqam) kiritilmagan'); return null; }
+        var res = await checkDiscount(fr, extra, w, date, tr.brand || '');
+        if (res.ok) item.discount = { type: extra.discount, pinfl: extra.pinfl, names: res.names };
+        else if (!w.fullPriceOk) {
+          setStatus(w, 'paused', (friendNames[id] || '') + ': chegirma tasdiqlanmadi — ' + res.msg);
+          alertUser('Chegirma tasdiqlanmadi', w.name + ': ' + (friendNames[id] || '') + ' — ' + res.msg + '. Kuzatuv to\'xtatildi.', false);
+          return null;
+        }
+      }
+      out.push(item);
+    }
+    var ages = out.map(function (p) { return L.ageOn(p.birthDay, date); });
+    if (ages.length && ages.every(function (a) { return a != null && a < 16; })) {
+      setStatus(w, 'paused', '16 yoshgacha bolalar kattalarsiz keta olmaydi'); return null;
+    }
+    return out;
+  }
+
+  async function tryDate(w, date, trains, acc) {
+    var n = w.people.length;
+    var list = trains.filter(function (tr) { return L.trainOk(tr, w, n); });
+    for (var i = 0; i < list.length; i++) {
+      if (w.status !== 'active' || !running) return;
+      var tr = list[i], map = await seatMap(date, w.dep.code, w.arv.code, tr.number);
+      var picks = L.choose(map, w);
+      if (!picks.length) continue;
+      if (!acc) { callUser(w, date, tr, picks[0]); return; }
+      log(w.name + ': ' + dmy(date) + ' №' + tr.number + ' da mos joy bor, band qilyapman…', 'hit');
+      var ppl = await buildPeople(w, date, tr);
+      if (!ppl) return;
+      for (var k = 0; k < Math.min(3, picks.length); k++) {
+        var r = await take(w, date, tr, picks[k], ppl, acc);
+        if (r !== 'next') return;
+      }
+    }
+  }
+
+  async function take(w, date, tr, pick, ppl, acc) {
+    var order;
+    try { order = L.assign(ppl, pick.seats); } catch (e) { return 'next'; }
+    var parts = L.chunks(order, L.ORDER_MAX).map(function (grp, i) {
+      return { people: grp, pick: Object.assign({}, pick, { seats: pick.seats.slice(i * L.ORDER_MAX, i * L.ORDER_MAX + grp.length) }) };
+    });
+    var made = [];
+    for (var i = 0; i < parts.length; i++) {
+      var body = L.reserveBody({ train: tr, pick: parts[i].pick, people: parts[i].people, date: date,
+                                 dep: w.dep, arv: w.arv, customer: customer(acc) });
+      var res = await reserve(body);
+      if (res.oid) { made.push({ oid: res.oid, seats: parts[i].pick.seats, car: pick.car }); continue; }
+      for (var j = 0; j < made.length; j++) await cancelOrder(made[j].oid, acc);   // guruhning yarmi qolmasin
+      if (res.unknown) {
+        setStatus(w, 'paused', 'Natija noma\'lum (' + res.unknown + '). Saytdagi buyurtmalarni tekshiring.');
+        alertUser('Tekshirib ko\'ring', w.name + ': band qilish natijasi noma\'lum. Saytdagi "Buyurtmalarim"ni oching.', true);
+        return 'stop';
+      }
+      var low = String(res.refused).toLowerCase();
+      log(w.name + ': rad etildi (' + res.code + '): ' + res.refused, 'err');
+      if (res.code === 403 || res.code === 429) return 'stop';
+      if (res.code === 409 && low.indexOf('faol') >= 0) {
+        setStatus(w, 'paused', 'Akkauntda to\'lanmagan bron bor: avval uni to\'lang yoki bekor qiling');
+        alertUser('Kuzatuv to\'xtadi', w.name + ': akkauntda to\'lanmagan bron bor. Uni to\'lang yoki bekor qiling, keyin kuzatuvni davom ettiring.', true);
+        return 'stop';
+      }
+      if (res.code === 409 && low.indexOf('lovchi') >= 0) {
+        setStatus(w, 'paused', 'Yo\'lovchida to\'lanmagan buyurtma bor: ' + res.refused);
+        alertUser('Kuzatuv to\'xtadi', w.name + ': yo\'lovchida to\'lanmagan buyurtma bor.', true);
+        return 'stop';
+      }
+      return 'next';
+    }
+    var until = now() + 12 * 60 * 1000;
+    w.orders = made.map(function (m) { return { oid: m.oid, car: m.car, seats: m.seats, date: date, train: tr.number, until: until }; });
+    var seatsTxt = made.map(function (m) { return m.seats.join(','); }).join(' + ');
+    var label = L.KIND_LABEL[pick.kind] + ', ' + L.berthLabel(pick.seats, pick.total, pick.kind);
+    setStatus(w, 'held', dmy(date) + ' №' + tr.number + ', ' + pick.car + '-vagon, joy ' + seatsTxt + ' (' + label + ')');
+    var text = w.name + ': ' + w.note + '. ' + hhmm(until) + ' gacha to\'lang! UzBron → "To\'lash".';
+    log('BAND QILINDI. ' + text, 'ok');
+    alertUser('🎉 Bilet band qilindi!', text, true);
+    if (ui.open) render(); else openPanel('home');
+    return 'held';
+  }
+
+  /* ---- Bilet bor, lekin saytga kirilmagan: foydalanuvchini chaqirish va kirishi bilan band qilish ---- */
+  var TAB = uid();
+  function leader() {
+    var l = load(K.leader, null);
+    if (!l || l.id === TAB || now() - l.t > 15000) { save(K.leader, { id: TAB, t: now() }); return true; }
+    return false;
+  }
+  function pendingNow() {
+    var p = load(K.pending, null);
+    if (!p) return null;
+    var w = find(p.wid);
+    if (!w || w.status !== 'active' || now() - p.seen > 4 * 60 * 1000 || now() - p.at > 25 * 60 * 1000) {
+      save(K.pending, null);
+      try { A.stopAlarm(); } catch (e) {}
+      if (w && w.status === 'active') log(w.name + ': joy endi ko\'rinmayapti, kuzatuv davom etyapti.');
+      return null;
+    }
+    return p;
+  }
+  function callUser(w, date, tr, pick) {
+    var label = dmy(date) + ' №' + tr.number + ', ' + L.KIND_LABEL[pick.kind] + ' ' + pick.car + '-vagon';
+    var p = load(K.pending, null);
+    if (p && p.wid === w.id && p.date === date && now() - p.at < 25 * 60 * 1000) {
+      p.seen = now(); p.label = label; save(K.pending, p); paintBanner(); return;
+    }
+    p = { wid: w.id, date: date, label: label, name: w.name, at: now(), seen: now(), rang: now(), ack: false };
+    save(K.pending, p);
+    log('🚨 BILET BOR: ' + w.name + ', ' + label + '. Saytga kiring: kirishingiz bilan darhol band qilaman.', 'hit');
+    alertUser('🚨 BILET BOR! Tez kiring', w.name + ': ' + label +
+      '.\nKIRISH tugmasini bosing, kirishingiz bilan o\'zi band qiladi.\nhttps://eticket.uzrailpass.uz/uz/auth/login', true);
+    paintBanner();
+  }
+  async function bookNow(p, w, acc) {
+    var lk = load(K.lock, null);
+    if (lk && lk.id !== TAB && now() - lk.t < 60000) return;
+    save(K.lock, { id: TAB, t: now() });
+    st.booking = true; st.fast = true; st.lastBook = now();
+    log('Kirildi! ' + w.name + ': darhol band qilyapman…', 'hit');
+    try {
+      var trains = await trainsList(p.date, w.dep.code, w.arv.code);
+      await tryDate(w, p.date, trains, acc);
+      if (w.status === 'held') save(K.pending, null);
+      else if (w.status === 'active') log('Hozircha band qilinmadi (joy olib ketilgan bo\'lishi mumkin). Qidirishda davom etyapman.', 'err');
+      else save(K.pending, null);
+    } catch (e) { log('Band qilishda xato: ' + e.message, 'err'); }
+    finally { st.booking = false; st.fast = false; save(K.lock, null); paintBanner(); if (ui.open) render(); }
+  }
+  async function hotCheck(p, w) {
+    st.busy = true;
+    try { var trains = await trainsList(p.date, w.dep.code, w.arv.code); await tryDate(w, p.date, trains, null); }
+    catch (e) {} finally { st.busy = false; }
+  }
+  setInterval(function () {
+    var p = pendingNow();
+    if (!p) { paintBanner(); return; }
+    var w = find(p.wid), acc = account();
+    if (acc) {
+      if (!st.booking && !st.busy && now() - (st.lastBook || 0) > 15000) bookNow(p, w, acc);
+    } else {
+      if (!p.ack && now() - p.rang > 60000) {             // turmaguningizcha har daqiqada qaytariladi
+        p.rang = now(); save(K.pending, p);
+        try { A.notify('🚨 BILET BOR!', p.name + ': ' + p.label + '. Saytga kiring!', true); } catch (e) {}
+      }
+      // Siz kirguningizcha joy hali bormi: har 20 soniyada shu sanani qayta ko'ramiz.
+      if (!st.busy && running && leader() && now() - (st.hotAt || 0) > 20000 && st.blockedUntil < now()) { st.hotAt = now(); hotCheck(p, w); }
+    }
+    paintBanner();
+  }, 1000);
+
+  function paintBanner() {
+    if (!ui.root) return;
+    var b = ui.root.getElementById('ban'); if (!b) return;
+    var p = load(K.pending, null), acc = account();
+    if (!p) { b.style.display = 'none'; b.innerHTML = ''; return; }
+    var onLogin = /\/auth\/login/.test(W.location.pathname);
+    var html;
+    if (acc || st.booking) html = '<b>✅ Kirildi — band qilinyapti…</b><div>' + esc(p.label) + '</div>';
+    else if (onLogin) html = '<b>🚨 BILET BOR: ' + esc(p.label) + '</b><div>Raqam va parolni kiriting va <b>KIRISH</b>ni bosing. Kirishingiz bilan o\'zi band qilaman.</div>' +
+      '<button data-a="silence2">🔕 Ovozni o\'chirish</button>';
+    else html = '<b>🚨 BILET BOR: ' + esc(p.name) + '</b><div>' + esc(p.label) + '</div>' +
+      '<button class="go" data-a="gologin">KIRISH</button><button data-a="silence2">🔕</button>';
+    if (b.innerHTML !== html) b.innerHTML = html;
+    b.style.display = 'block';
+  }
+
+  var timer = null;
+  function schedule() {
+    clearTimeout(timer);
+    var every = Math.max(30, Math.min(600, +cfg.interval || 60)) * 1000;
+    var wait = Math.max(1000, (st.lastTick + every) - now());
+    st.nextAt = now() + wait;
+    timer = setTimeout(function () { tick().catch(function (e) { log('Xato: ' + e.message, 'err'); }).then(schedule); }, wait);
+  }
+  function setRunning(on) {
+    running = !!on; save(K.run, running);
+    if (running) { st.lastTick = 0; log('Kuzatuv yoqildi.', 'ok'); schedule(); }
+    else { clearTimeout(timer); log('Kuzatuv to\'xtatildi.'); }
+    pushStatus(); render();
+  }
+  function pushStatus() {
+    var act = activeWatches().length, held = watches.filter(function (w) { return w.status === 'held'; }).length;
+    var on = running && (act + held) > 0;
+    try { A.watching(on, held ? ('✅ ' + held + ' ta bron to\'lovni kutyapti') : (act + ' ta kuzatuv · ' + (st.msg || 'ishlayapti'))); } catch (e) {}
+    try { A.keepScreenOn(on && !!cfg.screenOn); } catch (e) {}
+    paintFab();
+  }
+
+  /* ===================== 5. Kabinet (interfeys) ===================== */
+  var ui = { open: false, view: 'home', edit: null, host: null, root: null, stationHits: [], stationFor: '' };
+
+  var CSS = '' +
+    ':host{all:initial}*{box-sizing:border-box;font-family:system-ui,-apple-system,Roboto,sans-serif}' +
+    '.fab{position:fixed;left:6px;top:42%;width:44px;height:44px;border-radius:22px;border:0;color:#fff;font-size:20px;opacity:.92;' +
+    'box-shadow:0 4px 14px rgba(0,0,0,.35);z-index:2147483647;display:flex;align-items:center;justify-content:center}' +
+    '.fab.on{background:#0b6e4f}.fab.off{background:#6b7280}.fab.alert{background:#d9480f;animation:p 1s infinite}' +
+    '@keyframes p{50%{transform:scale(1.12)}}' +
+    '.pan{position:fixed;inset:0;background:#f4f6f5;z-index:2147483646;overflow:auto;color:#14211c;font-size:15px;padding-bottom:90px}' +
+    '.top{position:sticky;top:0;background:#0b6e4f;color:#fff;padding:12px 14px;display:flex;align-items:center;gap:10px;z-index:2}' +
+    '.top b{font-size:18px;flex:1}.top button{background:rgba(255,255,255,.18);color:#fff;border:0;border-radius:8px;padding:7px 11px;font-size:14px}' +
+    '.wrap{padding:12px}.card{background:#fff;border-radius:12px;padding:12px;margin-bottom:10px;box-shadow:0 1px 3px rgba(0,0,0,.08)}' +
+    '.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.sp{flex:1}' +
+    'h3{margin:4px 0 8px;font-size:15px;color:#0b6e4f}.mut{color:#6b7280;font-size:13px}' +
+    '.btn{border:0;border-radius:9px;padding:10px 14px;font-size:15px;background:#e7eeeb;color:#14211c}' +
+    '.btn.p{background:#0b6e4f;color:#fff}.btn.r{background:#fde8e8;color:#b42318}.btn.w{width:100%;margin-top:6px}' +
+    '.btn.big{padding:14px;font-size:17px;font-weight:600}' +
+    'label.ck{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid #eef1f0}' +
+    'input,select{font-size:15px;padding:9px;border:1px solid #cfd8d4;border-radius:8px;background:#fff;color:#14211c;max-width:100%}' +
+    'input[type=checkbox],input[type=radio]{width:20px;height:20px}' +
+    '.chip{display:inline-flex;align-items:center;gap:6px;background:#e3f2ec;color:#0b6e4f;border-radius:16px;padding:5px 10px;margin:3px 4px 3px 0;font-size:14px}' +
+    '.chip button{border:0;background:none;color:#b42318;font-size:16px;padding:0}' +
+    '.st{display:inline-block;border-radius:6px;padding:2px 7px;font-size:12px;font-weight:600}' +
+    '.st.active{background:#e3f2ec;color:#0b6e4f}.st.paused{background:#eceff1;color:#555}.st.held{background:#fff3bf;color:#8a5a00}.st.done{background:#d3f9d8;color:#2b8a3e}' +
+    '.held{background:#fff3bf;border:2px solid #f59f00}.alert{background:#fff4e6;border-left:4px solid #d9480f}' +
+    '.log div{font-size:12px;padding:4px 0;border-bottom:1px solid #eef1f0;font-family:monospace}.log .err{color:#b42318}.log .ok{color:#2b8a3e}.log .hit{color:#8a5a00}' +
+    '.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.hint{font-size:12px;color:#6b7280;margin-top:4px}' +
+    '.ban{position:fixed;left:8px;right:8px;top:8px;z-index:2147483647;background:#c92a2a;color:#fff;border-radius:12px;padding:12px 14px;' +
+    'font-size:15px;box-shadow:0 6px 20px rgba(0,0,0,.4)}.ban b{font-size:17px;display:block;margin-bottom:4px}' +
+    '.ban button{margin-top:8px;margin-right:8px;border:0;border-radius:9px;padding:12px 16px;font-size:16px;background:rgba(255,255,255,.2);color:#fff}' +
+    '.ban button.go{background:#fff;color:#c92a2a;font-weight:700;font-size:20px;padding:14px 30px}';
+
+  function attach() {
+    if (ui.host && D.documentElement.contains(ui.host)) return;
+    ui.host = D.createElement('div');
+    ui.host.id = 'uzbron-host';
+    D.documentElement.appendChild(ui.host);
+    ui.root = ui.host.attachShadow({ mode: 'open' });
+    ui.root.innerHTML = '<style>' + CSS + '</style><div id="pan"></div><div id="ban" class="ban" style="display:none"></div><button class="fab off" id="fab">🚆</button>';
+    ui.root.getElementById('fab').onclick = function () { ui.open ? closePanel() : openPanel('home'); };
+    ui.root.addEventListener('click', onClick);
+    ui.root.addEventListener('change', onChange);
+    ui.root.addEventListener('input', onInput);
+    paintFab();
+    if (ui.open) render();
+  }
+
+  function paintFab() {
+    if (!ui.root) return;
+    var f = ui.root.getElementById('fab'); if (!f) return;
+    var held = watches.some(function (w) { return w.status === 'held'; });
+    f.className = 'fab ' + (held || st.authLost ? 'alert' : running ? 'on' : 'off');
+    f.textContent = ui.open ? '✕' : '🚆';
+  }
+
+  function openPanel(view) { ui.open = true; ui.view = view || 'home'; render(); }
+  function closePanel() { ui.open = false; var p = ui.root.getElementById('pan'); p.innerHTML = ''; p.className = ''; paintFab(); }
+  W.__uzbBack = function () {
+    if (!ui.open) return false;
+    if (ui.view !== 'home') { openPanel('home'); return true; }
+    closePanel(); return true;
+  };
+
+  function render() {
+    if (!ui.root || !ui.open) return;
+    var p = ui.root.getElementById('pan');
+    p.className = 'pan';
+    var v = ui.view, body = v === 'edit' ? vEdit() : v === 'people' ? vPeople() : v === 'settings' ? vSettings() : v === 'log' ? vLog() : vHome();
+    var title = { home: 'UzBron', edit: ui.edit && ui.edit.id && find(ui.edit.id) ? 'Kuzatuvni o\'zgartirish' : 'Yangi kuzatuv',
+                  people: 'Yo\'lovchilar', settings: 'Sozlamalar', log: 'Jurnal' }[v];
+    p.innerHTML = '<div class="top">' + (v !== 'home' ? '<button data-a="home">←</button>' : '') +
+      '<b>' + esc(title) + '</b><button data-a="site">Sayt</button></div><div class="wrap">' + body + '</div>';
+    paintFab();
+  }
+
+  function find(id) { for (var i = 0; i < watches.length; i++) if (watches[i].id === id) return watches[i]; return null; }
+  function namesOf(w) { return (w.people || []).map(function (id) { return friendNames[id] || '?'; }).join(', '); }
+
+  function vHome() {
+    var acc = account(), h = '';
+    if (!acc) h += '<div class="card"><b>Saytga kirilmagan</b><div class="mut">Kuzatuv kirishsiz ham ishlaydi. Bilet chiqsa, signal chalinadi va "KIRISH" tugmasi chiqadi: ' +
+      'kirasiz, dastur o\'sha zahoti band qiladi. Kirib qo\'ysangiz (sessiya ~1 soat), sizni kutmay o\'zi band qiladi.</div>' +
+      '<button class="btn w" data-a="login">Hozir kirib qo\'yish</button></div>';
+    else {
+      var soon = acc.exp && acc.exp * 1000 - now() < 15 * 60 * 1000;
+      h += '<div class="card' + (soon ? ' alert' : '') + '"><div class="row"><div class="sp">Akkaunt: +' + esc(acc.phone) +
+        (acc.exp ? '<div class="mut">Sayt sessiyasi ' + hhmm(acc.exp * 1000) + ' gacha</div>' : '') + '</div>' +
+        (soon ? '<button class="btn p" data-a="login">Qayta kirish</button>' : '') + '</div></div>';
+    }
+    watches.filter(function (w) { return w.status === 'held'; }).forEach(function (w) {
+      var until = Math.max.apply(null, (w.orders || []).map(function (o) { return o.until; }).concat([0]));
+      h += '<div class="card held"><b>✅ Band qilindi: ' + esc(w.name) + '</b><div>' + esc(w.note) + '</div>' +
+        '<div class="mut">Yo\'lovchilar: ' + esc(namesOf(w)) + '</div><div style="margin:6px 0"><b>' + hhmm(until) + ' gacha to\'lang!</b></div>' +
+        '<button class="btn p w big" data-a="pay">💳 To\'lash (Buyurtmalarim)</button><button class="btn w" data-a="silence">🔕 Ovozni o\'chirish</button></div>';
+    });
+    h += '<div class="card"><div class="row"><div class="sp"><b>' + (running ? '🟢 Kuzatuv yoqilgan' : '⚪ Kuzatuv o\'chirilgan') + '</b>' +
+      '<div class="mut">' + esc(st.blockedUntil > now() ? ('Sayt cheklovi: ' + hhmm(st.blockedUntil) + ' gacha kutyapman') : (st.msg || (running ? 'Birinchi tekshiruv tez orada' : ''))) + '</div></div>' +
+      '<button class="btn ' + (running ? 'r' : 'p') + '" data-a="toggle">' + (running ? 'To\'xtatish' : 'Yoqish') + '</button></div></div>';
+    h += '<button class="btn p w big" data-a="new">＋ Yangi kuzatuv</button><div style="height:10px"></div>';
+    if (!watches.length) h += '<div class="card mut">Hali kuzatuv yo\'q. "Yangi kuzatuv" orqali yo\'nalish, sana va yo\'lovchilarni tanlang.</div>';
+    watches.slice().reverse().forEach(function (w) {
+      var stLabel = { active: 'qidirilmoqda', paused: 'to\'xtatilgan', held: 'band, to\'lov kutilmoqda', done: 'olindi' }[w.status] || w.status;
+      h += '<div class="card"><div class="row"><b class="sp">' + esc(w.name) + '</b><span class="st ' + esc(w.status) + '">' + esc(stLabel) + '</span></div>' +
+        '<div>' + esc(w.dep.name) + ' → ' + esc(w.arv.name) + '</div>' +
+        '<div class="mut">Sanalar: ' + esc((w.dates || []).map(dmy).join(', ')) + '</div>' +
+        '<div class="mut">Yo\'lovchilar: ' + esc(namesOf(w)) + '</div>' +
+        '<div class="mut">' + esc(w.kinds.map(function (k) { return L.KIND_LABEL[k]; }).join('/') + ' · ' +
+          ({ any: 'istalgan o\'rin', lower: 'faqat pastki', upper: 'faqat yuqori' }[w.berth]) + (w.together ? ' · yonma-yon' : '') +
+          (w.bokovoy ? ' · bokovoy ham' : '') + (w.train ? ' · №' + w.train : '') + (w.timeFrom || w.timeTo ? ' · ' + (w.timeFrom || '00:00') + '–' + (w.timeTo || '23:59') : '')) + '</div>' +
+        (w.note && w.status !== 'held' ? '<div class="mut" style="color:#8a5a00">' + esc(w.note) + '</div>' : '') +
+        '<div class="row" style="margin-top:8px">' +
+        (w.status === 'active' ? '<button class="btn" data-a="pause" data-id="' + w.id + '">⏸ To\'xtatish</button>' :
+         w.status !== 'held' ? '<button class="btn p" data-a="resume" data-id="' + w.id + '">▶ Davom</button>' : '') +
+        '<button class="btn" data-a="edit" data-id="' + w.id + '">✎</button>' +
+        '<button class="btn r" data-a="del" data-id="' + w.id + '">🗑</button></div></div>';
+    });
+    h += '<div class="grid2"><button class="btn" data-a="people">👥 Yo\'lovchilar</button><button class="btn" data-a="settings">⚙ Sozlamalar</button></div>' +
+      '<button class="btn w" data-a="log">📜 Jurnal</button>';
+    return h;
+  }
+
+  function stationSelect(which, cur) {
+    var opts = STATIONS.map(function (s) { return '<option value="' + s[0] + '"' + (cur && cur.code === s[0] ? ' selected' : '') + '>' + esc(s[1]) + '</option>'; });
+    var known = STATIONS.some(function (s) { return cur && s[0] === cur.code; });
+    if (cur && !known) opts.unshift('<option value="' + esc(cur.code) + '" selected>' + esc(cur.name) + '</option>');
+    var hits = ui.stationFor === which ? ui.stationHits : [];
+    return '<select data-f="' + which + '">' + opts.join('') + '</select>' +
+      '<input data-s="' + which + '" placeholder="Boshqa stansiya qidirish" style="margin-top:6px;width:100%">' +
+      (hits.length ? '<div>' + hits.map(function (s) { return '<span class="chip" data-a="pickst" data-w="' + which + '" data-code="' + esc(s.code) + '" data-name="' + esc(s.name) + '">' + esc(s.name) + '</span>'; }).join('') + '</div>' : '');
+  }
+
+  function vEdit() {
+    if (!ui.edit) { ui.view = 'home'; return vHome(); }
+    var w = ui.edit, fl = friendsCache.map, h = '';
+    h += '<div class="card"><h3>Nom</h3><input data-e="name" value="' + esc(w.name) + '" style="width:100%" placeholder="Masalan: Singlim Nukusga"></div>';
+    h += '<div class="card"><h3>Yo\'nalish</h3><div class="mut">Qayerdan</div>' + stationSelect('dep', w.dep) +
+      '<div style="text-align:center;margin:6px 0"><button class="btn" data-a="swap">⇅ Almashtirish</button></div><div class="mut">Qayerga</div>' + stationSelect('arv', w.arv) + '</div>';
+    h += '<div class="card"><h3>Ketish sanalari</h3><div class="row"><input type="date" data-e="newdate" min="' + todayIso() + '"><button class="btn p" data-a="adddate">Qo\'shish</button></div><div style="margin-top:6px">' +
+      (w.dates.length ? w.dates.slice().sort().map(function (d) { return '<span class="chip">' + esc(dmy(d)) + '<button data-a="rmdate" data-d="' + d + '">×</button></span>'; }).join('') : '<span class="mut">Kamida bitta sana qo\'shing</span>') +
+      '</div><div class="hint">Bir nechta sana qo\'shsangiz, birinchi mos kelgan kunga band qiladi.</div></div>';
+    h += '<div class="card"><h3>Yo\'lovchilar</h3>';
+    if (!account()) h += '<div class="mut">Yo\'lovchilar ro\'yxati uchun avval saytga kiring.</div>';
+    else if (!fl) h += '<div class="mut">Yuklanmoqda…</div>';
+    else {
+      var ids = Object.keys(fl);
+      if (!ids.length) h += '<div class="mut">Akkauntingizda saqlangan yo\'lovchi yo\'q. Saytdagi kabinetda "Yo\'lovchilar" bo\'limida qo\'shing.</div>';
+      ids.forEach(function (id) {
+        var on = w.people.indexOf(id) >= 0, low = (w.lowerFor || []).indexOf(id) >= 0, ex = people[id] || {};
+        h += '<label class="ck"><input type="checkbox" data-p="' + esc(id) + '"' + (on ? ' checked' : '') + '><span class="sp">' + esc(friendNames[id]) +
+          (ex.discount ? ' <span class="mut">(' + esc(discName(ex.discount)) + ')</span>' : '') + '</span>' +
+          (on ? '<span class="mut">pastki</span><input type="checkbox" data-low="' + esc(id) + '"' + (low ? ' checked' : '') + '>' : '') + '</label>';
+      });
+      h += '<div class="hint">"pastki" belgisi: shu odamga albatta pastki o\'rin. Chegirmani "Yo\'lovchilar" bo\'limida sozlaysiz.</div>' +
+        '<button class="btn w" data-a="reloadfr">↻ Ro\'yxatni yangilash</button>';
+    }
+    h += '</div>';
+    h += '<div class="card"><h3>Vagon turi</h3>' +
+      ['plaskart', 'kupe'].map(function (k) { return '<label class="ck"><input type="checkbox" data-k="' + k + '"' + (w.kinds.indexOf(k) >= 0 ? ' checked' : '') + '>' + L.KIND_LABEL[k] + '</label>'; }).join('') +
+      '<h3 style="margin-top:12px">O\'rin</h3>' +
+      [['any', 'Istalgan (avval pastki)'], ['lower', 'Faqat pastki'], ['upper', 'Faqat yuqori']].map(function (b) {
+        return '<label class="ck"><input type="radio" name="berth" data-b="' + b[0] + '"' + (w.berth === b[0] ? ' checked' : '') + '>' + b[1] + '</label>'; }).join('') +
+      '<label class="ck"><input type="checkbox" data-e="together"' + (w.together ? ' checked' : '') + '>Hammasi yonma-yon (bitta kupe/bo\'lim)</label>' +
+      '<label class="ck"><input type="checkbox" data-e="bokovoy"' + (w.bokovoy ? ' checked' : '') + '>Asosiy joy bo\'lmasa, bokovoy ham bo\'ladi</label></div>';
+    h += '<div class="card"><h3>Qo\'shimcha filtrlar</h3><div class="mut">Poyezd raqami (bo\'sh = istalgan)</div><input data-e="train" value="' + esc(w.train) + '" placeholder="masalan 054" style="width:100%">' +
+      '<div class="grid2" style="margin-top:8px"><div><div class="mut">Jo\'nash, dan</div><input type="time" data-e="timeFrom" value="' + esc(w.timeFrom) + '"></div>' +
+      '<div><div class="mut">gacha</div><input type="time" data-e="timeTo" value="' + esc(w.timeTo) + '"></div></div>' +
+      '<label class="ck"><input type="checkbox" data-e="fullPriceOk"' + (w.fullPriceOk ? ' checked' : '') + '>Chegirma tasdiqlanmasa, to\'liq narxda olaver</label>' +
+      '<label class="ck"><input type="checkbox" data-e="autoResume"' + (w.autoResume ? ' checked' : '') + '>Bron to\'lanmay qolsa, qayta qidirishni davom ettir</label></div>';
+    h += '<button class="btn p w big" data-a="savew">💾 Saqlash va qidirishni boshlash</button>';
+    return h;
+  }
+
+  function discName(code) { for (var i = 0; i < DISCOUNTS.length; i++) if (DISCOUNTS[i][0] === code) return DISCOUNTS[i][1]; return code; }
+
+  function vPeople() {
+    var fl = friendsCache.map, h = '<div class="card mut">Yo\'lovchilar eticket akkauntingizdagi "Yo\'lovchilar" ro\'yxatidan olinadi. Yangi odamni saytning kabinetida qo\'shasiz, keyin "Yangilash"ni bosing. ' +
+      'Pasport ma\'lumotlari ilovada saqlanmaydi, faqat saytda turadi.</div>';
+    if (!account()) return h + '<div class="card alert">Avval saytga kiring.</div><button class="btn p w" data-a="login">Saytga kirish</button>';
+    if (!fl) return h + '<div class="card mut">Yuklanmoqda…</div>';
+    Object.keys(fl).forEach(function (id) {
+      var ex = people[id] || {}, f = fl[id];
+      h += '<div class="card"><b>' + esc(friendNames[id]) + '</b><div class="mut">' + esc(f.birthDay || '') + '</div>' +
+        '<div class="mut" style="margin-top:8px">Chegirma</div><select data-disc="' + esc(id) + '">' +
+        DISCOUNTS.map(function (d) { return '<option value="' + d[0] + '"' + ((ex.discount || '') === d[0] ? ' selected' : '') + '>' + esc(d[1]) + '</option>'; }).join('') + '</select>' +
+        (ex.discount ? '<div class="mut" style="margin-top:8px">JSHSHIR (PINFL, 14 raqam) — chegirmani sayt shu orqali tekshiradi</div>' +
+          '<input data-pinfl="' + esc(id) + '" inputmode="numeric" maxlength="14" value="' + esc(ex.pinfl || '') + '" style="width:100%">' : '') + '</div>';
+    });
+    h += '<button class="btn w" data-a="reloadfr">↻ Yangilash</button>';
+    return h;
+  }
+
+  function vSettings() {
+    var bat = true; try { bat = A.batteryFree(); } catch (e) {}
+    return '<div class="card"><h3>Tekshirish oralig\'i</h3><select data-c="interval">' +
+      [30, 45, 60, 90, 120, 180].map(function (s) { return '<option value="' + s + '"' + (+cfg.interval === s ? ' selected' : '') + '>har ' + s + ' soniyada</option>'; }).join('') +
+      '</select><div class="hint">Har bir sana uchun bitta so\'rov. Juda tez-tez so\'rasangiz, sayt cheklov qo\'yishi mumkin: 60 soniya tavsiya etiladi.</div></div>' +
+      '<div class="card"><h3>Telefon ishlashi</h3><label class="ck"><input type="checkbox" data-c="screenOn"' + (cfg.screenOn ? ' checked' : '') + '>Kuzatuv paytida ekranni o\'chirma</label>' +
+      '<button class="btn w ' + (bat ? '' : 'p') + '" data-a="battery">' + (bat ? '🔋 Batareya cheklovi o\'chirilgan ✔' : '🔋 Batareya cheklovini o\'chirish (muhim!)') + '</button>' +
+      '<div class="hint">Redmi (MIUI): Sozlamalar → Ilovalar → UzBron → "Avtomatik ishga tushirish"ni yoqing va "Batareya tejash" → "Cheklovsiz" qiling.</div>' +
+      '<button class="btn w" data-a="testalarm">🔔 Ovozli xabarni sinash</button>' +
+      (A.web ? '<button class="btn w" data-a="notifyperm">Bildirishnomaga ruxsat berish</button>' +
+        '<div class="hint">Brauzerda: Firefox sahifasi ochiq va ekran yoqiq tursin. Telegram xabarini ham sozlang: telefon qulf bo\'lsa ham eshitiladi.</div>' : '') +
+      '</div>' +
+      '<div class="card"><h3>Akkaunt telefon raqami</h3><input data-c="phone" value="' + esc(cfg.phone) + '" placeholder="998901234567" inputmode="numeric" style="width:100%">' +
+      '<div class="hint">Odatda o\'zi aniqlanadi. Bron qilishda xato chiqsa, eticket\'ga kiradigan raqamingizni yozing.</div></div>' +
+      '<div class="card"><h3>Telegram xabar (ixtiyoriy)</h3><div class="mut">Bot tokeni</div><input data-c="tgToken" value="' + esc(cfg.tgToken) + '" style="width:100%">' +
+      '<div class="mut" style="margin-top:6px">Chat ID</div><input data-c="tgChat" value="' + esc(cfg.tgChat) + '" inputmode="numeric" style="width:100%">' +
+      '<button class="btn w" data-a="testtg">Sinov xabari</button></div>' +
+      '<div class="mut">Versiya ' + esc(A.version ? A.version() : '') + '</div>';
+  }
+
+  function vLog() {
+    return '<div class="card"><h3>Diagnostika</h3><pre style="white-space:pre-wrap;font-size:12px;margin:0">' + esc(diagText()) + '</pre>' +
+      '<button class="btn w" data-a="log">↻ Yangilash</button></div><div class="card log">' + (logs.length ? logs.map(function (l) {
+      return '<div class="' + esc(l.k) + '">' + hhmm(l.t) + ' ' + esc(l.m) + '</div>'; }).join('') : '<span class="mut">Bo\'sh</span>') + '</div>';
+  }
+
+  function newWatch() {
+    return { id: uid(), name: '', dep: { code: '2900000', name: 'TOSHKENT' }, arv: { code: '2900970', name: 'NUKUS' }, dates: [], people: [], lowerFor: [],
+             kinds: ['plaskart', 'kupe'], berth: 'any', together: true, bokovoy: false, train: '', timeFrom: '', timeTo: '',
+             fullPriceOk: false, autoResume: true, status: 'active', note: '', orders: [] };
+  }
+
+  function stationName(code) { for (var i = 0; i < STATIONS.length; i++) if (STATIONS[i][0] === code) return STATIONS[i][1].toUpperCase(); return null; }
+
+  async function loadFriends(force) {
+    if (!account()) return;
+    try { await friends(force); } catch (e) { log('Yo\'lovchilar: ' + e.message, 'err'); }
+    render();
+  }
+
+  var searchT = null;
+  function onInput(ev) {
+    var t = ev.target;
+    if (t.dataset.s) {
+      clearTimeout(searchT);
+      var which = t.dataset.s, q = t.value.trim();
+      if (q.length < 3) return;
+      searchT = setTimeout(async function () {
+        try { ui.stationHits = await stationSearch(q); ui.stationFor = which; render(); } catch (e) {}
+      }, 600);
+    }
+  }
+
+  function onChange(ev) {
+    var t = ev.target, d = t.dataset, w = ui.edit;
+    if (d.e && w) {
+      if (t.type === 'checkbox') w[d.e] = t.checked;
+      else if (d.e !== 'newdate') w[d.e] = t.value.trim();
+    }
+    if (d.f && w) { var nm = stationName(t.value) || (t.options[t.selectedIndex] || {}).text || t.value; w[d.f] = { code: t.value, name: String(nm).toUpperCase() }; }
+    if (d.p && w) {
+      var i = w.people.indexOf(d.p);
+      if (t.checked && i < 0) w.people.push(d.p);
+      if (!t.checked && i >= 0) { w.people.splice(i, 1); w.lowerFor = (w.lowerFor || []).filter(function (x) { return x !== d.p; }); }
+      render();
+    }
+    if (d.low && w) {
+      w.lowerFor = (w.lowerFor || []).filter(function (x) { return x !== d.low; });
+      if (t.checked) w.lowerFor.push(d.low);
+    }
+    if (d.k && w) {
+      w.kinds = w.kinds.filter(function (k) { return k !== d.k; });
+      if (t.checked) w.kinds.push(d.k);
+      w.kinds.sort(function (a, b) { return ['plaskart', 'kupe'].indexOf(a) - ['plaskart', 'kupe'].indexOf(b); });
+    }
+    if (d.b && w && t.checked) w.berth = d.b;
+    if (d.disc) { people[d.disc] = Object.assign({}, people[d.disc], { discount: t.value }); saveAll(); render(); }
+    if (d.pinfl) { people[d.pinfl] = Object.assign({}, people[d.pinfl], { pinfl: t.value.replace(/\D/g, '') }); saveAll(); }
+    if (d.c) {
+      cfg[d.c] = t.type === 'checkbox' ? t.checked : (d.c === 'interval' ? +t.value : t.value.trim());
+      saveAll(); pushStatus();
+      if (d.c === 'interval' && running) schedule();
+    }
+  }
+
+  function onClick(ev) {
+    var el = ev.target.closest('[data-a]'); if (!el) return;
+    var a = el.dataset.a, id = el.dataset.id, w;
+    try { A.unlockAudio && A.unlockAudio(); } catch (e) {}
+    if (a === 'gologin' || a === 'silence2') {
+      var pp = load(K.pending, null); if (pp) { pp.ack = true; save(K.pending, pp); }
+      try { A.stopAlarm(); } catch (e) {}
+      if (a === 'gologin') { closePanel(); W.location.href = '/uz/auth/login'; }
+      paintBanner(); return;
+    }
+    if (a === 'notifyperm') { try { A.askNotify(); A.notify('UzBron', 'Bildirishnomalar ishlayapti.', false); } catch (e) {} return; }
+    if (a === 'home') openPanel('home');
+    else if (a === 'site') closePanel();
+    else if (a === 'login') { closePanel(); W.location.href = '/uz/auth/login'; }
+    else if (a === 'pay') { try { A.stopAlarm(); } catch (e) {} closePanel(); W.location.href = '/uz/cabinet/orders'; }
+    else if (a === 'silence') { try { A.stopAlarm(); } catch (e) {} }
+    else if (a === 'toggle') setRunning(!running);
+    else if (a === 'new') { ui.edit = newWatch(); ui.stationHits = []; openPanel('edit'); loadFriends(false); }
+    else if (a === 'edit') { w = find(id); if (w) { ui.edit = JSON.parse(JSON.stringify(w)); ui.stationHits = []; openPanel('edit'); loadFriends(false); } }
+    else if (a === 'del') { w = find(id); if (w && W.confirm('"' + w.name + '" kuzatuvini o\'chiraymi?')) { watches = watches.filter(function (x) { return x.id !== id; }); saveAll(); pushStatus(); render(); } }
+    else if (a === 'pause') { w = find(id); if (w) { setStatus(w, 'paused', ''); pushStatus(); render(); } }
+    else if (a === 'resume') { w = find(id); if (w) { w.orders = []; setStatus(w, 'active', ''); if (!running) setRunning(true); else { pushStatus(); render(); } } }
+    else if (a === 'people') { openPanel('people'); loadFriends(false); }
+    else if (a === 'settings') openPanel('settings');
+    else if (a === 'log') openPanel('log');
+    else if (a === 'reloadfr') loadFriends(true);
+    else if (a === 'swap') { w = ui.edit; var t0 = w.dep; w.dep = w.arv; w.arv = t0; render(); }
+    else if (a === 'pickst') { ui.edit[el.dataset.w] = { code: el.dataset.code, name: String(el.dataset.name).toUpperCase() }; ui.stationHits = []; render(); }
+    else if (a === 'adddate') {
+      var inp = ui.root.querySelector('[data-e=newdate]'), v = inp && inp.value;
+      if (v && v >= todayIso() && ui.edit.dates.indexOf(v) < 0) { ui.edit.dates.push(v); render(); }
+    }
+    else if (a === 'rmdate') { ui.edit.dates = ui.edit.dates.filter(function (x) { return x !== el.dataset.d; }); render(); }
+    else if (a === 'savew') saveWatch();
+    else if (a === 'battery') { try { A.batterySettings(); } catch (e) {} }
+    else if (a === 'testalarm') { try { A.notify('UzBron sinovi', 'Bilet band qilinganda shunday xabar keladi.', true); } catch (e) {} }
+    else if (a === 'testtg') {
+      if (!cfg.tgToken || !cfg.tgChat) { A.toast('Token va Chat ID kiriting'); return; }
+      alertUser('UzBron', 'Sinov xabari: Telegram ulandi.', false); A.toast('Yuborildi, Telegram\'ni tekshiring');
+    }
+  }
+
+  function saveWatch() {
+    var w = ui.edit, err = '';
+    if (!w.dates.length) err = 'Kamida bitta sana qo\'shing';
+    else if (!w.people.length) err = 'Kamida bitta yo\'lovchini belgilang';
+    else if (!w.kinds.length) err = 'Vagon turini tanlang';
+    else if (w.dep.code === w.arv.code) err = 'Qayerdan va qayerga bir xil';
+    else if (w.berth === 'lower' && w.bokovoy) w.bokovoy = false;
+    if (err) { A.toast(err); return; }
+    w.dates = w.dates.filter(function (d) { return d >= todayIso(); }).sort();
+    if (!w.name) w.name = w.arv.name.charAt(0) + w.arv.name.slice(1).toLowerCase() + ' · ' + w.people.map(function (id) { return (friendNames[id] || '').split(' ')[1] || friendNames[id] || ''; }).join(', ');
+    var missing = w.people.filter(function (id) { var ex = people[id] || {}; return ex.discount && !/^\d{14}$/.test(ex.pinfl || ''); });
+    if (missing.length) { A.toast('Chegirma uchun JSHSHIR kiritilmagan: ' + missing.map(function (id) { return friendNames[id]; }).join(', ')); return; }
+    var old = find(w.id);
+    if (old && old.status === 'held') { A.toast('Bu kuzatuvda to\'lanmagan bron bor: avval to\'lang yoki kuting'); return; }
+    w.status = 'active'; w.note = ''; w.orders = [];
+    if (old) watches[watches.indexOf(old)] = w; else watches.push(w);
+    saveAll();
+    log('Kuzatuv saqlandi: ' + w.name + ' (' + w.dates.map(dmy).join(', ') + ')', 'ok');
+    ui.edit = null; ui.view = 'home';
+    if (!running) setRunning(true); else { st.lastTick = 0; schedule(); }
+    openPanel('home');
+  }
+
+  /* ===================== 6. Ishga tushirish ===================== */
+  root.__uzb = { attach: attach, tick: tick, L: L };
+  function boot() {
+    attach();
+    // SPA sahifa qayta chizilsa ham tugma yo'qolmasin.
+    setInterval(attach, 3000);
+    var signed = !!account();
+    setInterval(function () {
+      var now1 = !!account();
+      if (now1 !== signed) { signed = now1; log(now1 ? 'Saytga kirildi.' : 'Sayt sessiyasi yo\'q.', now1 ? 'ok' : ''); if (ui.open) render(); pushStatus(); }
+    }, 2000);
+    if (running) schedule();
+    pushStatus();
+    if (!load('uzb_seen_v1', false)) { save('uzb_seen_v1', true); openPanel('home'); }
+  }
+  if (D.readyState === 'loading') D.addEventListener('DOMContentLoaded', boot); else boot();
+})(typeof window !== 'undefined' ? window : this);
