@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.4.1
+// @version      1.4.2
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -392,7 +392,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.4.1 (brauzer)'; },
+      version: function () { return '1.4.2 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -559,8 +559,11 @@
     var acc = account(); if (!acc) throw new Error('saytga kirilmagan');
     var r = await api('POST', '/api/v1/users/friend/list', { userId: acc.id });
     if (r.status !== 200) throw new Error('friend/list HTTP ' + r.status);
-    var map = {};
-    (Array.isArray(r.json) ? r.json : []).forEach(function (f) {
+    var map = {}, j = r.json;
+    var list = Array.isArray(j) ? j : (j && (Array.isArray(j.data) ? j.data : Array.isArray(j.response) ? j.response
+               : (j.data && Array.isArray(j.data.friends)) ? j.data.friends : Array.isArray(j.friends) ? j.friends : null));
+    if (!list) throw new Error('yo\'lovchilar ro\'yxati kutilmagan ko\'rinishda keldi');
+    list.forEach(function (f) {
       var id = f.id || f.friendId; if (!id) return;
       map[id] = f;
       friendNames[id] = [f.lastname, f.firstname].filter(Boolean).join(' ');
@@ -1309,8 +1312,17 @@
   function stationName(code) { for (var i = 0; i < STATIONS.length; i++) if (STATIONS[i][0] === code) return STATIONS[i][1].toUpperCase(); return null; }
 
   async function loadFriends(force) {
-    if (!account()) return;
-    try { await friends(force); } catch (e) { log('Yo\'lovchilar: ' + e.message, 'err'); }
+    if (!account()) {
+      if (force) A.toast('Ro\'yxatni yangilash uchun shu sahifada saytga kiring (sessiya tugagan bo\'lishi mumkin).');
+      return;
+    }
+    try {
+      var m = await friends(force);
+      if (force) A.toast('Yangilandi: ' + Object.keys(m).length + ' ta yo\'lovchi');
+    } catch (e) {
+      log('Yo\'lovchilar: ' + e.message, 'err');
+      A.toast('Yo\'lovchilarni olib bo\'lmadi: ' + e.message);
+    }
     render();
   }
 
