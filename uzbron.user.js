@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.4.0
+// @version      1.4.1
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
-// @run-at       document-idle
+// @run-at       document-start
 // @noframes
 // @grant        none
 // @downloadURL  https://raw.githubusercontent.com/karimovsherali23/uzbron-skript/main/uzbron.user.js
@@ -392,7 +392,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.4.0 (brauzer)'; },
+      version: function () { return '1.4.1 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -419,6 +419,15 @@
   function load(k, def) { try { var v = JSON.parse(localStorage.getItem(k)); return v == null ? def : v; } catch (e) { return def; } }
   function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
   var cfg = Object.assign({}, CFG_DEF, load(K.cfg, {}));
+  // Bir martalik sozlash havolasi: ...#uzbtg=TOKEN,CHAT (manzilning # dan keyingi qismi saytga yuborilmaydi).
+  var tgFromLink = false;
+  try {
+    var mh = String(W.location.hash || '').match(/uzbtg=(\d{6,12}:[\w-]{30,}),(-?\d{3,20})/);
+    if (mh) {
+      cfg.tgToken = mh[1]; cfg.tgChat = mh[2]; save(K.cfg, cfg); tgFromLink = true;
+      W.history.replaceState(null, '', W.location.pathname + W.location.search);
+    }
+  } catch (e) {}
   var watches = load(K.watches, []);
   var people = load(K.people, {});          // friendId -> {discount, pinfl, lower}
   var friendNames = load(K.friends, {});    // friendId -> "Familiya Ism" (faqat ko'rsatish uchun)
@@ -946,7 +955,7 @@
     var seatsTxt = made.map(function (m) { return m.seats.join(','); }).join(' + ');
     var label = L.KIND_LABEL[pick.kind] + ', ' + L.berthLabel(pick.seats, pick.total, pick.kind);
     setStatus(w, 'held', dmy(date) + ' №' + tr.number + ', ' + pick.car + '-vagon, joy ' + seatsTxt + ' (' + label + ')');
-    var text = w.name + ': ' + w.note + '. ' + hhmm(until) + ' gacha to\'lang! UzBron → "To\'lash".';
+    var text = w.name + ': ' + w.note + '. ' + hhmm(until) + ' gacha to\'lang! To\'lov havolasi bir necha soniyada keladi.\nBuyurtmalarim: https://eticket.uzrailpass.uz/uz/cabinet/orders';
     log('BAND QILINDI. ' + text, 'ok');
     alertUser('🎉 Bilet band qilindi!', text, true);
     if (ui.open) render(); else openPanel('home');
@@ -1445,6 +1454,10 @@
     if (running) schedule();
     pushStatus();
     if (!load('uzb_seen_v1', false)) { save('uzb_seen_v1', true); openPanel('home'); }
+    if (tgFromLink) {
+      toast('Telegram ulandi ✔');
+      alertUser('UzBron', 'Telegram ulandi ✔ Bron va to\'lov havolalari shu yerga keladi.', false);
+    }
   }
   if (D.readyState === 'loading') D.addEventListener('DOMContentLoaded', boot); else boot();
 })(typeof window !== 'undefined' ? window : this);
