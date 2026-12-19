@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.4.2
+// @version      1.5.0
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -180,13 +180,33 @@
       if (w.berth === 'mix') {
         var nl = Math.max(0, Math.min(n, +w.lowerCount || 0));
         out = candidates(seatMap, kinds, n, nl, w.together, nl);
+        // Bitta bo'lim topilmasa: shu vagonda eng yaqin joylar. Avval pastki/yuqori soni saqlanadi, keyin istalgani.
+        if (!out.length && w.nearOk) out = candidates(seatMap, kinds, n, nl, false, nl);
+        if (!out.length && w.nearOk) out = candidates(seatMap, kinds, n, lowFlags, true);
+        if (!out.length && w.nearOk) out = candidates(seatMap, kinds, n, lowFlags, false);
+        out = near(out, w);
       }
       else if (w.berth === 'lower') out = candidates(seatMap, kinds, n, n, w.together);
       else if (w.berth === 'upper') out = tierPicks(seatMap, kinds, n, w.together, 'upper');
       else out = candidates(seatMap, kinds, n, lowFlags, w.together);
+      if (!out.length && w.nearOk && w.together && w.berth !== 'mix') {
+        out = near(w.berth === 'upper' ? tierPicks(seatMap, kinds, n, false, 'upper')
+          : candidates(seatMap, kinds, n, w.berth === 'lower' ? n : lowFlags, false), w);
+      }
       if (!out.length && w.bokovoy && kinds.indexOf('plaskart') >= 0 && w.berth !== 'lower')
         out = tierPicks(seatMap, ['plaskart'], n, w.together, 'bokovoy');
       return out;
+    }
+
+    // "Yaqinroq" deganda: joylar ko'pi bilan 3 ta qo'shni bo'lim ichida; eng zich birinchi.
+    function near(list, w) {
+      if (!w.nearOk) return list;
+      return list.filter(function (p) {
+        var s = p.seats; return compartment(s[s.length - 1]) - compartment(s[0]) <= 2;
+      }).sort(function (a, b) {
+        var sa = spread(a.seats), sb = spread(b.seats);
+        return (sa[0] - sb[0]) || (sa[2] - sb[2]) || ((a.seats[a.seats.length - 1] - a.seats[0]) - (b.seats[b.seats.length - 1] - b.seats[0]));
+      });
     }
 
     // Passengers in seat order; those who need a lower berth get odd seats.
@@ -392,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.4.2 (brauzer)'; },
+      version: function () { return '1.5.0 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -1185,7 +1205,7 @@
         '<div class="mut">Yo\'lovchilar: ' + esc(namesOf(w)) + '</div>' +
         '<div class="mut">' + esc(w.kinds.map(function (k) { return L.KIND_LABEL[k]; }).join('/') + ' · ' +
           ({ any: 'istalgan o\'rin', lower: 'faqat pastki', upper: 'faqat yuqori', mix: (+w.lowerCount || 0) + ' pastki + ' + Math.max(0, w.people.length - (+w.lowerCount || 0)) + ' yuqori' }[w.berth]) + (w.together ? ' · yonma-yon' : '') +
-          (w.bokovoy ? ' · bokovoy ham' : '') + (w.train ? ' · №' + w.train : '') + (w.timeFrom || w.timeTo ? ' · ' + (w.timeFrom || '00:00') + '–' + (w.timeTo || '23:59') : '')) + '</div>' +
+          (w.together && w.nearOk ? ' (bo\'lmasa yaqinrog\'i)' : '') + (w.bokovoy ? ' · bokovoy ham' : '') + (w.train ? ' · №' + w.train : '') + (w.timeFrom || w.timeTo ? ' · ' + (w.timeFrom || '00:00') + '–' + (w.timeTo || '23:59') : '')) + '</div>' +
         (w.note && w.status !== 'held' ? '<div class="mut" style="color:#8a5a00">' + esc(w.note) + '</div>' : '') +
         '<div class="row" style="margin-top:8px">' +
         (w.status === 'active' ? '<button class="btn" data-a="pause" data-id="' + w.id + '">⏸ To\'xtatish</button>' :
@@ -1243,6 +1263,7 @@
           return '<option value="' + k + '"' + ((+w.lowerCount || 0) === k ? ' selected' : '') + '>' + k + ' ta pastki, ' + Math.max(0, w.people.length - k) + ' ta yuqori</option>'; }).join('') +
         '</select></div><div class="hint">Masalan 4 kishi: 2 pastki + 2 yuqori — bitta kupe yoki plaskart bo\'limiga to\'g\'ri keladi. Kim pastkiga tushishini ism yonidagi "pastki" belgisi bilan tanlaysiz.</div>' : '') +
       '<label class="ck"><input type="checkbox" data-e="together"' + (w.together ? ' checked' : '') + '>Hammasi yonma-yon (bitta kupe/bo\'lim)</label>' +
+      '<label class="ck"><input type="checkbox" data-e="nearOk"' + (w.nearOk ? ' checked' : '') + '>Bitta bo\'lim topilmasa, shu vagondagi eng yaqin joylarni olaver</label>' +
       '<label class="ck"><input type="checkbox" data-e="bokovoy"' + (w.bokovoy ? ' checked' : '') + '>Asosiy joy bo\'lmasa, bokovoy ham bo\'ladi</label></div>';
     h += '<div class="card"><h3>Qo\'shimcha filtrlar</h3><div class="mut">Poyezd raqami (bo\'sh = istalgan)</div><input data-e="train" value="' + esc(w.train) + '" placeholder="masalan 054" style="width:100%">' +
       '<div class="grid2" style="margin-top:8px"><div><div class="mut">Jo\'nash, dan</div><input type="time" data-e="timeFrom" value="' + esc(w.timeFrom) + '"></div>' +
@@ -1305,7 +1326,7 @@
 
   function newWatch() {
     return { id: uid(), name: '', dep: { code: '2900000', name: 'TOSHKENT' }, arv: { code: '2900970', name: 'NUKUS' }, dates: [], people: [], lowerFor: [],
-             kinds: ['plaskart', 'kupe'], berth: 'any', together: true, bokovoy: false, train: '', timeFrom: '', timeTo: '',
+             kinds: ['plaskart', 'kupe'], berth: 'any', together: true, nearOk: true, bokovoy: false, train: '', timeFrom: '', timeTo: '',
              fullPriceOk: false, autoResume: true, status: 'active', note: '', orders: [] };
   }
 
