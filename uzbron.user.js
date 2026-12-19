@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.1.0
+// @version      1.2.0
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-idle
@@ -355,7 +355,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.1.0 (brauzer)'; },
+      version: function () { return '1.2.0 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -582,6 +582,87 @@
   }
   function customer(acc) { return { id: acc.id, username: acc.phone, ip: 'eticket.uzrailpass.uz' }; }
 
+  /* To'lov havolasi: saytning o'z to'lov oqimi (Hamkorbank sahifasi). Hech narsa to'lanmaydi va karta
+   * ma'lumotlari ishlatilmaydi: faqat bankning to'lov sahifasi manzili olinadi, to'lovni foydalanuvchi o'zi qiladi. */
+  var BANK_HOST = 'acq-invoice.hamkorbank.uz';
+  function bankUrl(u) {
+    try { var x = new URL(String(u)); if (x.protocol === 'https:' && x.host === BANK_HOST) return x.href; } catch (e) {}
+    throw new Error('kutilmagan to\'lov manzili');
+  }
+  function socketFor(uid) {
+    return new Promise(function (res, rej) {
+      var ws, q = [], waiters = [];
+      try { ws = new WebSocket((W.location.protocol === 'https:' ? 'wss://' : 'ws://') + W.location.host + '/ws'); }
+      catch (e) { rej(e); return; }
+      var t = setTimeout(function () { rej(new Error('WebSocket ulanmadi')); try { ws.close(); } catch (e) {} }, 10000);
+      ws.onopen = function () { clearTimeout(t); ws.send(JSON.stringify({ group: uid, subscribe: 1 })); res(api0); };
+      ws.onerror = function () { clearTimeout(t); rej(new Error('WebSocket xatosi')); };
+      ws.onmessage = function (m) {
+        var e = null; try { e = JSON.parse(m.data); } catch (x) {}
+        if (!e) return;
+        q.push(e); waiters.slice().forEach(function (f) { f(); });
+      };
+      var api0 = {
+        close: function () { try { ws.close(); } catch (e) {} },
+        wait: function (oid, ok, bad, secs) {
+          return new Promise(function (r2, j2) {
+            var end = setTimeout(function () { done(); j2(new Error('javob kelmadi: ' + ok)); }, (secs || 25) * 1000);
+            function check() {
+              for (var i = 0; i < q.length; i++) {
+                var e = q[i], d = e && e.data;
+                if (!d || typeof d !== 'object' || d.orderId !== oid) continue;
+                if (e.state === bad) { q.splice(i, 1); done(); j2(new Error('sayt rad etdi: ' + bad)); return; }
+                if (e.state === ok && e.status === 'Success') { q.splice(i, 1); done(); r2(d); return; }
+              }
+            }
+            function done() { clearTimeout(end); waiters = waiters.filter(function (f) { return f !== check; }); }
+            waiters.push(check); check();
+          });
+        }
+      };
+    });
+  }
+  async function payLink(oid, acc) {
+    var METHOD = 'HamkorbankWebView', pid = oid + '_PAYMENT', base = W.location.origin;
+    var ws = await socketFor(acc.id);
+    try {
+      await sleep(800);
+      var ok = false;
+      for (var i = 0; i < 12 && !ok; i++) {             // bank ro'yxatda bir necha soniyadan keyin paydo bo'ladi
+        var r = await api('POST', '/api/v3/payment-type/list', { paymentId: pid });
+        if (r.status === 200 && Array.isArray(r.json)) ok = r.json.some(function (t) { return (t.paymentTypes || []).indexOf(METHOD) >= 0; });
+        if (!ok) await sleep(1500);
+      }
+      if (!ok) throw new Error('bu buyurtmada Hamkorbank to\'lovi yo\'q');
+      var r1 = await api('POST', '/api/v1/payment/select-payment-type', { id: oid, paymentId: pid, type: METHOD, withLoyaltyProgram: null });
+      if (r1.status !== 200) throw new Error('to\'lov turini tanlash HTTP ' + r1.status);
+      var d = await ws.wait(oid, 'SELECT_PAYMENT_SUCCEEDED', 'SELECT_PAYMENT_FAILED');
+      if (!d.paymentSystemId) throw new Error('bank raqami kelmadi');
+      var r2 = await api('POST', '/api/v1/hamkorbank-web-view/prepare-payment', { id: d.paymentSystemId,
+        failedUrl: base + '/uz/pages/cancel-order/' + oid, successUrl: base + '/uz/pages/status-check' });
+      if (r2.status !== 200) throw new Error('to\'lovni tayyorlash HTTP ' + r2.status);
+      var d2 = await ws.wait(oid, 'PREPARE_PAYMENT_SUCCEEDED', 'PREPARE_PAYMENT_FAILED');
+      return bankUrl(d2.payUrl);
+    } finally { ws.close(); }
+  }
+  async function makeLinks(w, acc) {
+    var orders = w.orders || [], links = [];
+    for (var i = 0; i < orders.length; i++) {
+      if (orders[i].payUrl) { links.push(orders[i].payUrl); continue; }
+      try {
+        orders[i].payUrl = await payLink(orders[i].oid, acc);
+        links.push(orders[i].payUrl); saveAll();
+      } catch (e) { log('To\'lov havolasi: ' + e.message, 'err'); }
+    }
+    if (links.length) {
+      log('To\'lov havolasi tayyor.', 'ok');
+      alertUser('💳 To\'lov havolasi', w.name + ': ' + w.note + '\n' + hhmm(Math.max.apply(null, orders.map(function (o) { return o.until; }))) +
+        ' gacha to\'lang:\n' + links.join('\n'), false);
+    }
+    if (ui.open) render();
+    return links;
+  }
+
   /* Diagnostika: saytning o'z so'rovlari holatini kuzatish (faqat manzil va holat kodi; tana o'qilmaydi). */
   var diag = { xhr: [] };
   function noteXhr(path, status, why) {
@@ -807,6 +888,7 @@
     log('BAND QILINDI. ' + text, 'ok');
     alertUser('🎉 Bilet band qilindi!', text, true);
     if (ui.open) render(); else openPanel('home');
+    makeLinks(w, acc).catch(function () {});
     return 'held';
   }
 
@@ -1011,7 +1093,10 @@
       var until = Math.max.apply(null, (w.orders || []).map(function (o) { return o.until; }).concat([0]));
       h += '<div class="card held"><b>✅ Band qilindi: ' + esc(w.name) + '</b><div>' + esc(w.note) + '</div>' +
         '<div class="mut">Yo\'lovchilar: ' + esc(namesOf(w)) + '</div><div style="margin:6px 0"><b>' + hhmm(until) + ' gacha to\'lang!</b></div>' +
-        '<button class="btn p w big" data-a="pay">💳 To\'lash (Buyurtmalarim)</button><button class="btn w" data-a="silence">🔕 Ovozni o\'chirish</button></div>';
+        (w.orders || []).filter(function (o) { return o.payUrl; }).map(function (o, i) {
+          return '<a class="btn p w big" style="display:block;text-align:center;text-decoration:none" href="' + esc(o.payUrl) + '" target="_blank" rel="noopener">💳 Hamkorbank orqali to\'lash' + ((w.orders.length > 1) ? ' (' + (i + 1) + ')' : '') + '</a>'; }).join('') +
+        ((w.orders || []).some(function (o) { return !o.payUrl; }) ? '<button class="btn p w" data-a="mklink" data-id="' + w.id + '">🔗 To\'lov havolasini yaratish</button>' : '') +
+        '<button class="btn w" data-a="pay">Buyurtmalarim (saytda to\'lash)</button><button class="btn w" data-a="silence">🔕 Ovozni o\'chirish</button></div>';
     });
     h += '<div class="card"><div class="row"><div class="sp"><b>' + (running ? '🟢 Kuzatuv yoqilgan' : '⚪ Kuzatuv o\'chirilgan') + '</b>' +
       '<div class="mut">' + esc(st.blockedUntil > now() ? ('Sayt cheklovi: ' + hhmm(st.blockedUntil) + ' gacha kutyapman') : (st.msg || (running ? 'Birinchi tekshiruv tez orada' : ''))) + '</div></div>' +
@@ -1203,6 +1288,12 @@
       try { A.stopAlarm(); } catch (e) {}
       if (a === 'gologin') { closePanel(); W.location.href = '/uz/auth/login'; }
       paintBanner(); return;
+    }
+    if (a === 'mklink') {
+      var wl = find(id), ac = account();
+      if (!ac) { A.toast('Avval saytga kiring'); return; }
+      if (wl) { A.toast('Havola yaratilyapti…'); makeLinks(wl, ac); }
+      return;
     }
     if (a === 'notifyperm') { try { A.askNotify(); A.notify('UzBron', 'Bildirishnomalar ishlayapti.', false); } catch (e) {} return; }
     if (a === 'home') openPanel('home');
