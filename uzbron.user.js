@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.8.3
+// @version      1.9.0
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.8.3 (brauzer)'; },
+      version: function () { return '1.9.0 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -1275,8 +1275,19 @@
     h += '<div class="card"><div class="row"><div class="sp"><b>' + (running ? '🟢 Kuzatuv yoqilgan' : '⚪ Kuzatuv o\'chirilgan') + '</b>' +
       '<div class="mut">' + esc(st.blockedUntil > now() ? ('Sayt cheklovi: ' + hhmm(st.blockedUntil) + ' gacha kutyapman') : (st.msg || (running ? 'Birinchi tekshiruv tez orada' : ''))) + '</div></div>' +
       '<button class="btn ' + (running ? 'r' : 'p') + '" data-a="toggle">' + (running ? 'To\'xtatish' : 'Yoqish') + '</button></div></div>';
+    if (!watches.length) {
+      var s1 = !!acc || Object.keys(friendNames).length > 0, s2 = Object.keys(friendNames).length > 0, s3 = !!load('uzb_sound_ok_v1', false);
+      var step = function (ok, num, title, text, btn) {
+        return '<div class="row" style="padding:8px 0;border-bottom:1px solid #eef1f0"><span style="font-size:20px">' + (ok ? '✅' : num) + '</span>' +
+          '<div class="sp"><b>' + title + '</b><div class="mut">' + text + '</div></div>' + (ok ? '' : btn) + '</div>';
+      };
+      h += '<div class="card"><h3>Boshlash — 3 qadam</h3>' +
+        step(s1 && s2, '1️⃣', 'Saytga kiring', 'Yo\'lovchilaringiz ro\'yxati shundan olinadi (bir marta kifoya).', '<button class="btn p" data-a="login">Kirish</button>') +
+        step(s3, '2️⃣', 'Ovozni sinang', 'Bilet chiqqanda shunday signal chaladi.', '<button class="btn p" data-a="testalarm">Sinash</button>') +
+        step(false, '3️⃣', 'Kuzatuv qo\'shing', 'Yo\'nalish, sana va yo\'lovchilarni tanlaysiz — tamom.', '') +
+        '</div>';
+    }
     h += '<button class="btn p w big" data-a="new">＋ Yangi kuzatuv</button><div style="height:10px"></div>';
-    if (!watches.length) h += '<div class="card mut">Hali kuzatuv yo\'q. "Yangi kuzatuv" orqali yo\'nalish, sana va yo\'lovchilarni tanlang.</div>';
     watches.slice().reverse().forEach(function (w) {
       var stLabel = { active: 'qidirilmoqda', paused: 'to\'xtatilgan', held: 'band, to\'lov kutilmoqda', done: 'olindi' }[w.status] || w.status;
       h += '<div class="card"><div class="row"><b class="sp">' + esc(w.name) + '</b><span class="st ' + esc(w.status) + '">' + esc(stLabel) + '</span></div>' +
@@ -1335,6 +1346,7 @@
     h += '</div>';
     h += '<div class="card"><h3>Vagon turi</h3>' +
       ['plaskart', 'kupe'].map(function (k) { return '<label class="ck"><input type="checkbox" data-k="' + k + '"' + (w.kinds.indexOf(k) >= 0 ? ' checked' : '') + '>' + L.KIND_LABEL[k] + '</label>'; }).join('') +
+      '<div class="hint">Ikkalasini belgilasangiz, qaysi biri chiqsa o\'shani oladi.</div>' +
       '<h3 style="margin-top:12px">O\'rin</h3>' +
       [['any', 'Istalgan (avval pastki)'], ['lower', 'Faqat pastki'], ['upper', 'Faqat yuqori'], ['mix', 'Aralash: belgilangan sonda pastki, qolgani yuqori']].map(function (b) {
         return '<label class="ck"><input type="radio" name="berth" data-b="' + b[0] + '"' + (w.berth === b[0] ? ' checked' : '') + '>' + b[1] + '</label>'; }).join('') +
@@ -1342,7 +1354,10 @@
         [0, 1, 2, 3, 4].filter(function (k) { return k <= Math.max(1, w.people.length); }).map(function (k) {
           return '<option value="' + k + '"' + ((+w.lowerCount || 0) === k ? ' selected' : '') + '>' + k + ' ta pastki, ' + Math.max(0, w.people.length - k) + ' ta yuqori</option>'; }).join('') +
         '</select></div><div class="hint">Masalan 4 kishi: 2 pastki + 2 yuqori — bitta kupe yoki plaskart bo\'limiga to\'g\'ri keladi. Kim pastkiga tushishini ism yonidagi "pastki" belgisi bilan tanlaysiz.</div>' : '') +
-      '<label class="ck"><input type="checkbox" data-e="together"' + (w.together ? ' checked' : '') + '>Hammasi yonma-yon (bitta kupe/bo\'lim)</label>' +
+      '<label class="ck"><input type="checkbox" data-e="together"' + (w.together ? ' checked' : '') + '>Hammasi yonma-yon (bitta kupe/bo\'lim)</label></div>' +
+      '<button class="btn w" data-a="adv" style="margin-bottom:10px">' + (ui.adv ? '▲ Qo\'shimcha sozlamalarni yopish' : '▼ Qo\'shimcha sozlamalar (shart emas)') + '</button>';
+    if (!ui.adv) { h += '<button class="btn p w big" data-a="savew">💾 Saqlash va qidirishni boshlash</button>'; return h; }
+    h += '<div class="card"><h3>Joy topilmasa</h3>' +
       '<label class="ck"><input type="checkbox" data-e="nearOk"' + (w.nearOk ? ' checked' : '') + '>Bitta bo\'lim topilmasa, shu vagondagi eng yaqin joylarni olaver</label>' +
       '<label class="ck"><input type="checkbox" data-e="partialOk"' + (w.partialOk ? ' checked' : '') + '>Hammaga joy bo\'lmasa, borini olaver (masalan 1-2 kishiga), qolganlarga qidirishda davom et</label>' +
       (w.partialOk ? '<label class="ck" style="padding-left:28px"><input type="checkbox" data-e="restSameTrain"' + (w.restSameTrain !== false ? ' checked' : '') + '>Qolganlarini faqat o\'sha poyezdga</label>' +
@@ -1525,8 +1540,12 @@
     }
     else if (a === 'rmdate') { ui.edit.dates = ui.edit.dates.filter(function (x) { return x !== el.dataset.d; }); render(); }
     else if (a === 'savew') saveWatch();
+    else if (a === 'adv') { ui.adv = !ui.adv; render(); }
     else if (a === 'battery') { try { A.batterySettings(); } catch (e) {} }
-    else if (a === 'testalarm') { try { A.notify('UzBron sinovi', 'Bilet band qilinganda shunday xabar keladi.', true); } catch (e) {} }
+    else if (a === 'testalarm') {
+      try { A.askNotify && A.askNotify(); A.notify('UzBron sinovi', 'Bilet band qilinganda shunday xabar keladi.', true); } catch (e) {}
+      save('uzb_sound_ok_v1', true); setTimeout(function () { try { A.stopAlarm(); } catch (e) {} render(); }, 6000);
+    }
     else if (a === 'testtg') {
       if (!cfg.tgToken || !cfg.tgChat) { A.toast('Token va Chat ID kiriting'); return; }
       alertUser('UzBron', 'Sinov xabari: Telegram ulandi.', false); A.toast('Yuborildi, Telegram\'ni tekshiring');
