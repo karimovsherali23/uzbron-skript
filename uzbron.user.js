@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.8.0
+// @version      1.8.1
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.8.0 (brauzer)'; },
+      version: function () { return '1.8.1 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -898,7 +898,7 @@
         setStatus(w, 'active', 'To\'langan: ' + done.join('; ') + '. Qolgan ' + r.people.length + ' kishi uchun ' + (r.train ? 'shu poyezdga' : 'shu sanaga') + ' qidiryapman…');
         log(w.name + ': 1-qism to\'landi ✔, qolgan ' + r.people.length + ' kishi uchun darhol qidiryapman.', 'ok');
         alertUser('✔ To\'landi — davom etyapman', w.name + ': qolgan ' + r.people.length + ' kishi uchun ' + (r.train ? '№' + r.train + ' poyezdiga' : dmy(r.date) + ' sanasiga') + ' qidiryapman.', false);
-        st.lastTick = 0;          // keyingi tekshiruvni kutmaymiz
+        st.lastTick = 0; st.lastAt = {};   // keyingi tekshiruvni kutmaymiz
       }
       else if (states.length && states.every(function (s) { return s === 'COMPLETED'; })) {
         setStatus(w, 'done', 'To\'landi ✔' + ((w.paidNotes || []).length ? ' (hammasi)' : ''));
@@ -1512,7 +1512,7 @@
     else if (a === 'edit') { w = find(id); if (w) { ui.edit = JSON.parse(JSON.stringify(w)); ui.stationHits = []; openPanel('edit'); loadFriends(false); } }
     else if (a === 'del') { w = find(id); if (w && W.confirm('"' + w.name + '" kuzatuvini o\'chiraymi?')) { watches = watches.filter(function (x) { return x.id !== id; }); saveAll(); pushStatus(); render(); } }
     else if (a === 'pause') { w = find(id); if (w) { setStatus(w, 'paused', ''); pushStatus(); render(); } }
-    else if (a === 'resume') { w = find(id); if (w) { w.orders = []; setStatus(w, 'active', ''); if (!running) setRunning(true); else { pushStatus(); render(); } } }
+    else if (a === 'resume') { w = find(id); if (w) { w.orders = []; st.lastAt = {}; setStatus(w, 'active', ''); if (!running) setRunning(true); else { pushStatus(); render(); } } }
     else if (a === 'people') { openPanel('people'); loadFriends(false); }
     else if (a === 'settings') openPanel('settings');
     else if (a === 'log') openPanel('log');
@@ -1554,6 +1554,7 @@
     saveAll();
     log('Kuzatuv saqlandi: ' + w.name + ' (' + w.dates.map(dmy).join(', ') + ')', 'ok');
     ui.edit = null; ui.view = 'home';
+    st.lastAt = {};
     if (!running) setRunning(true); else { st.lastTick = 0; schedule(); }
     openPanel('home');
   }
