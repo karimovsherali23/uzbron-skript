@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.1
+// @version      1.9.2
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.1 (brauzer)'; },
+      version: function () { return '1.9.2 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -916,8 +916,12 @@
         alertUser('Bilet olindi', w.name + ': to\'lov qabul qilindi.', false);
       } else if (states.some(function (s) { return s === 'CANCELLED' || s === 'FAILED'; }) ||
                  orders.every(function (o) { return o.until + 3 * 60 * 1000 < now(); }) && !states.some(function (s) { return s === 'COMPLETED'; })) {
+        var early = states.some(function (s) { return s === 'CANCELLED' || s === 'FAILED'; }) && orders.some(function (o) { return o.until > now(); });
+        var why = early ? 'Sayt bronni muddatidan oldin bekor qildi (' + states.join(',') + ')' : 'Bron muddati tugadi (to\'lanmadi)';
+        log(w.name + ': ' + why + '.', 'err');
+        if (early) alertUser('Bron bekor bo\'ldi', w.name + ': ' + why + '. Qayta qidiryapman.', false);
         w.orders = []; w.rest = null;
-        if (w.autoResume) { setStatus(w, 'active', 'Bron muddati tugadi, qayta qidiryapman'); log(w.name + ': bron to\'lanmadi, qayta qidiruvga qaytdi.'); }
+        if (w.autoResume) { setStatus(w, 'active', why + ', qayta qidiryapman'); log(w.name + ': qayta qidiruvga qaytdi.'); }
         else { setStatus(w, 'paused', 'Bron to\'lanmay qoldi'); log(w.name + ': bron to\'lanmay qoldi, kuzatuv to\'xtatildi.'); }
       }
     }
