@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.0
+// @version      1.9.1
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.0 (brauzer)'; },
+      version: function () { return '1.9.1 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -738,10 +738,20 @@
       return bankUrl(d2.payUrl);
     } finally { ws.close(); }
   }
+  var linkBusy = {};
   async function makeLinks(w, acc) {
+    // Bitta bron uchun to'lov havolasi faqat bir marta, bir vaqtda bitta so'rov bilan tayyorlanadi:
+    // ikki marta tayyorlash bankda ikki to'lov boshlaydi va sayt bronni bekor qilishi mumkin.
+    if (linkBusy[w.id]) { A.toast('Havola tayyorlanyapti, kuting…'); return []; }
+    linkBusy[w.id] = true;
+    try { return await makeLinks0(w, acc); } finally { linkBusy[w.id] = false; if (ui.open) render(); }
+  }
+  async function makeLinks0(w, acc) {
     var orders = w.orders || [], links = [];
     for (var i = 0; i < orders.length; i++) {
       if (orders[i].payUrl) { links.push(orders[i].payUrl); continue; }
+      if (orders[i].linkTried) { log('To\'lov havolasi bu bron uchun allaqachon so\'ralgan: qayta so\'ramayman. "Buyurtmalarim" orqali to\'lang.', 'err'); continue; }
+      orders[i].linkTried = true; saveAll();
       try {
         orders[i].payUrl = await payLink(orders[i].oid, acc);
         links.push(orders[i].payUrl); saveAll();
@@ -1268,8 +1278,9 @@
       h += '<div class="card held"><b>✅ Band qilindi: ' + esc(w.name) + '</b><div>' + esc(w.note) + '</div>' +
         '<div class="mut">Yo\'lovchilar: ' + esc(namesOf(w)) + '</div><div style="margin:6px 0"><b>' + hhmm(until) + ' gacha to\'lang!</b></div>' +
         (w.orders || []).filter(function (o) { return o.payUrl; }).map(function (o, i) {
-          return '<a class="btn p w big" style="display:block;text-align:center;text-decoration:none" href="' + esc(o.payUrl) + '" target="_blank" rel="noopener">💳 Hamkorbank orqali to\'lash' + ((w.orders.length > 1) ? ' (' + (i + 1) + ')' : '') + '</a>'; }).join('') +
-        ((w.orders || []).some(function (o) { return !o.payUrl; }) ? '<button class="btn p w" data-a="mklink" data-id="' + w.id + '">🔗 To\'lov havolasini yaratish</button>' : '') +
+          return '<a class="btn p w big" data-a="paylink" style="display:block;text-align:center;text-decoration:none" href="' + esc(o.payUrl) + '" target="_blank" rel="noopener">💳 Hamkorbank orqali to\'lash' + ((w.orders.length > 1) ? ' (' + (i + 1) + ')' : '') + '</a>'; }).join('') +
+        ((w.orders || []).some(function (o) { return !o.payUrl && !o.linkTried; }) ? (linkBusy[w.id] ? '<div class="btn w" style="text-align:center">⏳ Havola tayyorlanyapti…</div>'
+          : '<button class="btn p w" data-a="mklink" data-id="' + w.id + '">🔗 To\'lov havolasini yaratish</button>') : '') +
         '<button class="btn w" data-a="pay">Buyurtmalarim (saytda to\'lash)</button><button class="btn w" data-a="silence">🔕 Ovozni o\'chirish</button></div>';
     });
     h += '<div class="card"><div class="row"><div class="sp"><b>' + (running ? '🟢 Kuzatuv yoqilgan' : '⚪ Kuzatuv o\'chirilgan') + '</b>' +
@@ -1511,6 +1522,7 @@
       paintBanner(); return;
     }
     if (a === 'mklink') {
+      try { A.stopAlarm(); } catch (e) {}
       var wl = find(id), ac = account();
       if (!ac) { A.toast('Avval saytga kiring'); return; }
       if (wl) { A.toast('Havola yaratilyapti…'); makeLinks(wl, ac); }
@@ -1521,6 +1533,7 @@
     else if (a === 'site') closePanel();
     else if (a === 'login') { closePanel(); W.location.href = '/uz/auth/login'; }
     else if (a === 'pay') { try { A.stopAlarm(); } catch (e) {} closePanel(); W.location.href = '/uz/cabinet/orders'; }
+    else if (a === 'paylink') { try { A.stopAlarm(); } catch (e) {} }
     else if (a === 'silence') { try { A.stopAlarm(); } catch (e) {} }
     else if (a === 'toggle') setRunning(!running);
     else if (a === 'new') { ui.edit = newWatch(); ui.stationHits = []; openPanel('edit'); loadFriends(false); }
