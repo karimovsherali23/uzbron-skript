@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.7.1
+// @version      1.8.0
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.7.1 (brauzer)'; },
+      version: function () { return '1.8.0 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -434,7 +434,7 @@
     ['2900680', 'Andijon'], ['2900940', 'Namangan'], ['2900880', "Qo'qon"], ['2900920', "Marg'ilon"], ['2900796', 'Shahrisabz']];
   var DISCOUNTS = [['', "Chegirmasiz"], ['STUDENT', 'Talaba'], ['PENSIONER', 'Pensioner'], ['DISABLED', 'Nogironligi bor'],
     ['ELDERLY_ALONE', "Yolg'iz keksa"], ['ELDERLY_ALONE_CARER', "Yolg'iz keksa hamrohi"]];
-  var CFG_DEF = { interval: 60, phone: '', tgToken: '', tgChat: '', screenOn: true };
+  var CFG_DEF = { interval: 60, todayInterval: 20, phone: '', tgToken: '', tgChat: '', screenOn: true };
 
   function load(k, def) { try { var v = JSON.parse(localStorage.getItem(k)); return v == null ? def : v; } catch (e) { return def; } }
   function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
@@ -851,10 +851,17 @@
         if (!ds.length) { setStatus(w, 'paused', 'Sanalar o\'tib ketdi'); return; }
         ds.forEach(function (d) { var k = w.dep.code + '|' + w.arv.code + '|' + d; (routes[k] = routes[k] || []).push(w); });
       });
-      var keys = Object.keys(routes);
+      // Bugungi sana tez-tez (standart 20 s), keyingi kunlar odatdagi oraliqda (standart 60 s).
+      st.lastAt = st.lastAt || {};
+      var today = todayIso();
+      var keys = Object.keys(routes).filter(function (k) {
+        var every = (k.split('|')[2] === today ? todayEvery() : normalEvery()) - 1500;
+        return !st.lastAt[k] || now() - st.lastAt[k] >= every;
+      });
       for (var i = 0; i < keys.length; i++) {
         if (!running || st.blockedUntil > now()) break;
         var p = keys[i].split('|'), date = p[2], trains;
+        st.lastAt[keys[i]] = now();
         try { trains = await trainsList(date, p[0], p[1]); }
         catch (e) { log(dmy(date) + ': ' + e.message, 'err'); continue; }
         st.checks++;
@@ -1141,9 +1148,13 @@
   }
 
   var timer = null;
+  function normalEvery() { return Math.max(30, Math.min(600, +cfg.interval || 60)) * 1000; }
+  function todayEvery() { return Math.max(20, Math.min(normalEvery() / 1000, +cfg.todayInterval || 20)) * 1000; }
   function schedule() {
     clearTimeout(timer);
-    var every = Math.max(30, Math.min(600, +cfg.interval || 60)) * 1000;
+    var t0 = todayIso();
+    var hasToday = activeWatches().some(function (w) { return (w.dates || []).indexOf(t0) >= 0; });
+    var every = hasToday ? todayEvery() : normalEvery();
     var wait = Math.max(1000, (st.lastTick + every) - now());
     st.nextAt = now() + wait;
     timer = setTimeout(function () { tick().catch(function (e) { log('Xato: ' + e.message, 'err'); }).then(schedule); }, wait);
@@ -1374,7 +1385,9 @@
     var bat = true; try { bat = A.batteryFree(); } catch (e) {}
     return '<div class="card"><h3>Tekshirish oralig\'i</h3><select data-c="interval">' +
       [30, 45, 60, 90, 120, 180].map(function (s) { return '<option value="' + s + '"' + (+cfg.interval === s ? ' selected' : '') + '>har ' + s + ' soniyada</option>'; }).join('') +
-      '</select><div class="hint">Har bir sana uchun bitta so\'rov. Juda tez-tez so\'rasangiz, sayt cheklov qo\'yishi mumkin: 60 soniya tavsiya etiladi.</div></div>' +
+      '</select><div class="mut" style="margin-top:8px">Bugungi sana</div><select data-c="todayInterval">' +
+      [20, 30, 45, 60].map(function (s2) { return '<option value="' + s2 + '"' + (+cfg.todayInterval === s2 ? ' selected' : '') + '>har ' + s2 + ' soniyada</option>'; }).join('') +
+      '</select><div class="hint">Bugungi sana tezroq, qolgan kunlar yuqoridagi oraliqda tekshiriladi. Har bir sana uchun bitta so\'rov; juda tez so\'rasangiz, sayt cheklov qo\'yishi mumkin.</div></div>' +
       '<div class="card"><h3>Telefon ishlashi</h3><label class="ck"><input type="checkbox" data-c="screenOn"' + (cfg.screenOn ? ' checked' : '') + '>Kuzatuv paytida ekranni o\'chirma</label>' +
       '<button class="btn w ' + (bat ? '' : 'p') + '" data-a="battery">' + (bat ? '🔋 Batareya cheklovi o\'chirilgan ✔' : '🔋 Batareya cheklovini o\'chirish (muhim!)') + '</button>' +
       '<div class="hint">Redmi (MIUI): Sozlamalar → Ilovalar → UzBron → "Avtomatik ishga tushirish"ni yoqing va "Batareya tejash" → "Cheklovsiz" qiling.</div>' +
@@ -1466,9 +1479,9 @@
     if (d.disc) { people[d.disc] = Object.assign({}, people[d.disc], { discount: t.value }); saveAll(); render(); }
     if (d.pinfl) { people[d.pinfl] = Object.assign({}, people[d.pinfl], { pinfl: t.value.replace(/\D/g, '') }); saveAll(); }
     if (d.c) {
-      cfg[d.c] = t.type === 'checkbox' ? t.checked : (d.c === 'interval' ? +t.value : t.value.trim());
+      cfg[d.c] = t.type === 'checkbox' ? t.checked : ((d.c === 'interval' || d.c === 'todayInterval') ? +t.value : t.value.trim());
       saveAll(); pushStatus();
-      if (d.c === 'interval' && running) schedule();
+      if ((d.c === 'interval' || d.c === 'todayInterval') && running) schedule();
     }
   }
 
