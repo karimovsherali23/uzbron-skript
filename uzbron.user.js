@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.5.0
+// @version      1.6.0
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.5.0 (brauzer)'; },
+      version: function () { return '1.6.0 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -872,13 +872,24 @@
         try { s = await lifecycle(orders[j].oid, acc); } catch (e) {}
         states.push(s);
       }
-      if (states.length && states.every(function (s) { return s === 'COMPLETED'; })) {
-        setStatus(w, 'done', 'To\'landi ✔');
+      if (states.length && states.every(function (s) { return s === 'COMPLETED'; }) && w.rest && w.rest.people.length) {
+        var r = w.rest, done = (w.paidNotes || []).concat([w.note]);
+        w.paidNotes = done;
+        w.people = r.people; w.lowerFor = r.lowerFor; w.dates = [r.date]; w.train = r.train; w.preferCar = r.car;
+        if (w.berth === 'mix') w.lowerCount = r.lowerCount;
+        w.orders = []; w.rest = null;
+        setStatus(w, 'active', 'To\'langan: ' + done.join('; ') + '. Qolgan ' + r.people.length + ' kishini shu poyezdga band qilyapman…');
+        log(w.name + ': 1-qism to\'landi ✔, qolgan ' + r.people.length + ' kishi uchun darhol qidiryapman.', 'ok');
+        alertUser('✔ To\'landi — davom etyapman', w.name + ': qolgan ' + r.people.length + ' kishini №' + r.train + ' poyezdiga band qilyapman.', false);
+        st.lastTick = 0;          // keyingi tekshiruvni kutmaymiz
+      }
+      else if (states.length && states.every(function (s) { return s === 'COMPLETED'; })) {
+        setStatus(w, 'done', 'To\'landi ✔' + ((w.paidNotes || []).length ? ' (hammasi)' : ''));
         log(w.name + ': to\'lov qilindi, bilet olindi.', 'ok');
         alertUser('Bilet olindi', w.name + ': to\'lov qabul qilindi.', false);
       } else if (states.some(function (s) { return s === 'CANCELLED' || s === 'FAILED'; }) ||
                  orders.every(function (o) { return o.until + 3 * 60 * 1000 < now(); }) && !states.some(function (s) { return s === 'COMPLETED'; })) {
-        w.orders = [];
+        w.orders = []; w.rest = null;
         if (w.autoResume) { setStatus(w, 'active', 'Bron muddati tugadi, qayta qidiryapman'); log(w.name + ': bron to\'lanmadi, qayta qidiruvga qaytdi.'); }
         else { setStatus(w, 'paused', 'Bron to\'lanmay qoldi'); log(w.name + ': bron to\'lanmay qoldi, kuzatuv to\'xtatildi.'); }
       }
@@ -924,6 +935,7 @@
       if (w.status !== 'active' || !running) return;
       var tr = list[i], map = await seatMap(date, w.dep.code, w.arv.code, tr.number);
       var picks = L.choose(map, w);
+      if (w.preferCar) picks.sort(function (a, b) { return (a.car === w.preferCar ? 0 : 1) - (b.car === w.preferCar ? 0 : 1); });
       if (!picks.length) continue;
       if (!acc) { callUser(w, date, tr, picks[0]); return; }
       log(w.name + ': ' + dmy(date) + ' №' + tr.number + ' da mos joy bor, band qilyapman…', 'hit');
@@ -952,7 +964,19 @@
                                  dep: w.dep, arv: w.arv, customer: customer(acc) });
       var res = await reserve(body);
       if (res.oid) { made.push({ oid: res.oid, seats: parts[i].pick.seats, car: pick.car }); continue; }
-      for (var j = 0; j < made.length; j++) await cancelOrder(made[j].oid, acc);   // guruhning yarmi qolmasin
+      if (made.length) {
+        // Birinchi qism(lar) band bo'ldi, keyingisi bo'lmadi (masalan: sayt bir akkauntda bitta to'lanmagan bronga
+        // ruxsat beradi). Band bo'lganini saqlaymiz; qolganlar shu poyezdga to'lovdan keyin band qilinadi.
+        var restPeople = [];
+        for (var q = i; q < parts.length; q++) parts[q].people.forEach(function (pp) { restPeople.push(pp); });
+        var usedLow = 0; made.forEach(function (m) { m.seats.forEach(function (x) { if (x % 2) usedLow++; }); });
+        w.rest = { people: restPeople.map(function (pp) { return pp.id || pp.friendId; }),
+                   lowerFor: restPeople.filter(function (pp) { return pp.lower; }).map(function (pp) { return pp.id || pp.friendId; }),
+                   lowerCount: Math.max(0, Math.min(restPeople.length, (+w.lowerCount || 0) - usedLow)),
+                   date: date, train: tr.number, car: pick.car, why: String(res.refused || res.unknown || '').slice(0, 120) };
+        log(w.name + ': ' + made.length + '-qism band qilindi, qolgan ' + restPeople.length + ' kishi to\'lovdan keyin (' + (res.refused || res.unknown) + ')', 'hit');
+        break;
+      }
       if (res.unknown) {
         setStatus(w, 'paused', 'Natija noma\'lum (' + res.unknown + '). Saytdagi buyurtmalarni tekshiring.');
         alertUser('Tekshirib ko\'ring', w.name + ': band qilish natijasi noma\'lum. Saytdagi "Buyurtmalarim"ni oching.', true);
@@ -973,12 +997,15 @@
       }
       return 'next';
     }
+    if (!made.length) return 'next';
     var until = now() + 12 * 60 * 1000;
     w.orders = made.map(function (m) { return { oid: m.oid, car: m.car, seats: m.seats, date: date, train: tr.number, until: until }; });
     var seatsTxt = made.map(function (m) { return m.seats.join(','); }).join(' + ');
     var label = L.KIND_LABEL[pick.kind] + ', ' + L.berthLabel(pick.seats, pick.total, pick.kind);
     setStatus(w, 'held', dmy(date) + ' №' + tr.number + ', ' + pick.car + '-vagon, joy ' + seatsTxt + ' (' + label + ')');
-    var text = w.name + ': ' + w.note + '. ' + hhmm(until) + ' gacha to\'lang! To\'lov havolasi bir necha soniyada keladi.\nBuyurtmalarim: https://eticket.uzrailpass.uz/uz/cabinet/orders';
+    var text = w.name + ': ' + w.note + '. ' + hhmm(until) + ' gacha to\'lang! To\'lov havolasi bir necha soniyada keladi.' +
+      (w.rest ? '\nQolgan ' + w.rest.people.length + ' kishi: shu to\'lov o\'tishi bilan o\'sha poyezdga darhol band qilaman.' : '') +
+      '\nBuyurtmalarim: https://eticket.uzrailpass.uz/uz/cabinet/orders';
     log('BAND QILINDI. ' + text, 'ok');
     alertUser('🎉 Bilet band qilindi!', text, true);
     if (ui.open) render(); else openPanel('home');
