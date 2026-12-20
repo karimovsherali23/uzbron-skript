@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.7.0
+// @version      1.7.1
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.7.0 (brauzer)'; },
+      version: function () { return '1.7.1 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -565,9 +565,18 @@
     return f.trains || f.list || [];
   }
   async function seatMap(date, dep, arv, number) {
+    // Bir tekshiruv ichida bir xil poyezd xaritasi bir marta so'raladi (bir nechta kuzatuv bo'lishib oladi).
+    var key = [date, dep, arv, number, account() ? 1 : 0].join('|');
+    st.maps = st.maps || {};
+    var hit = st.maps[key];
+    if (hit && now() - hit.t < 20000) return hit.v;
     var r = await api('POST', '/api/v1/handbook/trains', { depDate: date, depStationCode: dep, arvStationCode: arv, trainNumber: number, trainId: null });
-    if (r.status !== 200) throw new Error('seat-map HTTP ' + r.status);
-    return ((r.json || {}).data || {}).train || {};
+    var v;
+    if (r.status === 204 || r.status === 401) v = null;          // xarita berilmadi (kirilmagan yoki joy yo'q)
+    else if (r.status !== 200) throw new Error('seat-map HTTP ' + r.status);
+    else v = ((r.json || {}).data || {}).train || {};
+    st.maps[key] = { t: now(), v: v };
+    return v;
   }
   async function stationSearch(name) {
     var r = await api('POST', '/api/v1/handbook/stations/list', { name: name });
@@ -830,6 +839,7 @@
     if (!leader()) { st.msg = 'Kuzatuv boshqa varaqda ishlayapti'; return; }
     // Qidirish uchun saytga kirish shart emas. Kirish faqat band qilishda kerak.
     var acc = account();
+    st.maps = {};                          // har tekshiruvda yangi xarita
     if (st.authLost && acc) { st.authLost = false; log('Saytga kirilgan, davom etyapman.', 'ok'); }
     st.busy = true;
     try {
@@ -940,6 +950,19 @@
     for (var i = 0; i < list.length; i++) {
       if (w.status !== 'active' || !running) return;
       var tr = list[i], map = await seatMap(date, w.dep.code, w.arv.code, tr.number);
+      if (!map) {
+        // Xarita berilmadi. Kirilmagan bo'lsa: poyezdlar ro'yxatidagi bo'sh joylar soniga qarab chaqiramiz,
+        // aniq joy kirganingizdan keyin tanlanadi. Kirilgan bo'lsa: bu poyezdda mos joy yo'q.
+        if (!acc) {
+          var need = w.partialOk ? 1 : n, best = null;
+          (tr.cars || []).forEach(function (c) {
+            var kd = L.kindOf(c.type || '');
+            if (kd && w.kinds.indexOf(kd) >= 0 && (c.freeSeats || 0) >= need && (!best || c.freeSeats > best.freeSeats)) best = { kind: kd, freeSeats: c.freeSeats };
+          });
+          if (best) { callUser(w, date, tr, { kind: best.kind, car: '', free: best.freeSeats }, 0); return; }
+        }
+        continue;
+      }
       var picks = L.choose(map, w), ids = w.people;
       if (!picks.length && w.partialOk && n > 1) {
         for (var kk = n - 1; kk >= 1 && !picks.length; kk--) { var sw = subWatch(w, kk); picks = L.choose(map, sw); if (picks.length) ids = sw.people; }
@@ -1052,7 +1075,7 @@
     return p;
   }
   function callUser(w, date, tr, pick, only) {
-    var label = dmy(date) + ' №' + tr.number + ', ' + L.KIND_LABEL[pick.kind] + ' ' + pick.car + '-vagon' + (only ? ' (' + only + ' kishiga)' : '');
+    var label = dmy(date) + ' №' + tr.number + ', ' + L.KIND_LABEL[pick.kind] + (pick.car ? ' ' + pick.car + '-vagon' : ' (' + pick.free + ' ta bo\'sh joy)') + (only ? ' (' + only + ' kishiga)' : '');
     var p = load(K.pending, null);
     if (p && p.wid === w.id && p.date === date && now() - p.at < 25 * 60 * 1000) {
       p.seen = now(); p.label = label; save(K.pending, p); paintBanner(); return;
