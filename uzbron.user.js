@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.8.1
+// @version      1.8.2
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.8.1 (brauzer)'; },
+      version: function () { return '1.8.2 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -1571,6 +1571,12 @@
       if (now1 !== signed) { signed = now1; log(now1 ? 'Saytga kirildi.' : 'Sayt sessiyasi yo\'q.', now1 ? 'ok' : ''); if (ui.open) render(); pushStatus(); }
     }, 2000);
     if (running) schedule();
+    // Telefon ochilib sahifaga qaytilganda navbatdagi tekshiruvni kutmaymiz: darhol tekshiramiz.
+    try {
+      D.addEventListener('visibilitychange', function () {
+        if (D.visibilityState === 'visible' && running && now() - st.lastTick > 5000) { st.lastAt = {}; st.lastTick = 0; schedule(); }
+      });
+    } catch (e) {}
     pushStatus();
     if (!load('uzb_seen_v1', false)) { save('uzb_seen_v1', true); openPanel('home'); }
     if (tgFromLink) {
