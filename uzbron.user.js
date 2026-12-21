@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.2
+// @version      1.9.3
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.2 (brauzer)'; },
+      version: function () { return '1.9.3 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -506,13 +506,19 @@
   }
 
   var lastCall = 0;
+  // So'rov 20 soniyada javob bermasa, uziladi: aks holda bitta "osilgan" so'rov butun kuzatuvni to'xtatib qo'yadi.
+  function tfetch(url, opt, ms) {
+    var ctl = W.AbortController ? new W.AbortController() : null;
+    var t = setTimeout(function () { try { ctl && ctl.abort(); } catch (e) {} }, ms || 20000);
+    return fetch(url, Object.assign({}, opt || {}, ctl ? { signal: ctl.signal } : {})).finally(function () { clearTimeout(t); });
+  }
   async function api(method, path, body) {
     var gap = (st.fast ? 300 : 1200) - (now() - lastCall);   // odatda kamida 1.2 s; band qilishda 0.3 s
     if (gap > 0) await sleep(gap);
     lastCall = now();
     var x = cookie('XSRF-TOKEN');
     if (!x) {
-      try { await fetch('/api/v1/csrf-token', { credentials: 'include' }); } catch (e) {}
+      try { await tfetch('/api/v1/csrf-token', { credentials: 'include' }, 10000); } catch (e) {}
       x = cookie('XSRF-TOKEN') || '';
     }
     // Saytning o'z sahifalari yuboradigan sarlavhalarning aynan o'zi.
@@ -523,7 +529,7 @@
     // Sayt 403 ni eskirgan CSRF belgisi uchun ham beradi va o'zi bir marta yangilab qayta yuboradi.
     // Biz ham shunday qilamiz; ikkinchi marta ham 403 bo'lsa, bu cheklov.
     if (r.status === 403 && !/reserve/.test(path)) {
-      try { await fetch('/api/v1/csrf-token', { credentials: 'include' }); } catch (e) {}
+      try { await tfetch('/api/v1/csrf-token', { credentials: 'include' }, 10000); } catch (e) {}
       r = await send();
     }
     var text = '', json = null;
@@ -535,7 +541,7 @@
 
     function send() {
       var hh = Object.assign({}, h, { 'X-XSRF-TOKEN': cookie('XSRF-TOKEN') || x });
-      return fetch(path, { method: method, credentials: 'include', headers: hh, body: body == null ? undefined : JSON.stringify(body) });
+      return tfetch(path, { method: method, credentials: 'include', headers: hh, body: body == null ? undefined : JSON.stringify(body) }, 20000);
     }
   }
 
@@ -844,7 +850,9 @@
   }
 
   async function tick() {
+    if (st.busy && now() - (st.busyAt || 0) > 120000) { st.busy = false; log('Tekshiruv osilib qolgan edi, qayta boshladim.', 'err'); }
     if (!running || st.busy) return;
+    st.busyAt = now();
     if (st.blockedUntil > now()) { st.msg = 'Sayt cheklovi: ' + hhmm(st.blockedUntil) + ' gacha kutyapman'; return; }
     if (!leader()) { st.msg = 'Kuzatuv boshqa varaqda ishlayapti'; return; }
     // Qidirish uchun saytga kirish shart emas. Kirish faqat band qilishda kerak.
@@ -1079,10 +1087,12 @@
   /* ---- Bilet bor, lekin saytga kirilmagan: foydalanuvchini chaqirish va kirishi bilan band qilish ---- */
   var TAB = uid();
   function leader() {
-    var l = load(K.leader, null);
-    if (!l || l.id === TAB || now() - l.t > 15000) { save(K.leader, { id: TAB, t: now() }); return true; }
-    return false;
+    var l = load(K.leader, null), vis = D.visibilityState === 'visible';
+    // Ko'rinib turgan varaq har doim boshqaradi (fondagi varaqni brauzer uxlatadi).
+    if (vis || !l || l.id === TAB || now() - l.t > 15000) { if (!l || l.id !== TAB || now() - l.t > 2000) save(K.leader, { id: TAB, t: now(), vis: vis }); return true; }
+    return !!(l && !l.vis && now() - l.t > 15000);
   }
+  setInterval(function () { var l = load(K.leader, null); if (l && l.id === TAB) save(K.leader, { id: TAB, t: now(), vis: D.visibilityState === 'visible' }); }, 5000);
   function pendingNow() {
     var p = load(K.pending, null);
     if (!p) return null;
@@ -1124,7 +1134,7 @@
     finally { st.booking = false; st.fast = false; save(K.lock, null); paintBanner(); if (ui.open) render(); }
   }
   async function hotCheck(p, w) {
-    st.busy = true;
+    st.busy = true; st.busyAt = now();
     try { var trains = await trainsList(p.date, w.dep.code, w.arv.code); await tryDate(w, p.date, trains, null); }
     catch (e) {} finally { st.busy = false; }
   }
