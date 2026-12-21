@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.3
+// @version      1.9.4
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.3 (brauzer)'; },
+      version: function () { return '1.9.4 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -825,6 +825,7 @@
       'localStorage: ' + keys(W.localStorage),
       'Cookie nomlari: ' + (D.cookie.split(';').map(function (c) { return c.split('=')[0].trim(); }).filter(Boolean).join(', ') || '-'),
       'Brauzer: ' + String(W.navigator.userAgent).replace(/^Mozilla\/5\.0 /, '').slice(0, 140),
+      'Skript tekshiruvlari: ' + st.checks + ' ta, oxirgisi ' + (st.lastTick ? hhmm(st.lastTick) : '-') + (st.blockedUntil > now() ? ' · cheklov ' + hhmm(st.blockedUntil) + ' gacha' : '') + (running ? '' : ' · KUZATUV O\'CHIQ'),
       'Saytning oxirgi so\'rovlari:'
     ].concat(diag.xhr.length ? diag.xhr : ['(hali yo\'q)']).join('\n');
   }
@@ -883,6 +884,7 @@
         try { trains = await trainsList(date, p[0], p[1]); }
         catch (e) { log(dmy(date) + ': ' + e.message, 'err'); continue; }
         st.checks++;
+        noteRoute(keys[i], trains);
         var ws = routes[keys[i]];
         for (var j = 0; j < ws.length; j++) {
           if (ws[j].status !== 'active') continue;
@@ -896,6 +898,28 @@
       pushStatus();
       if (ui.open && ui.view === 'home') render();
     }
+  }
+
+  // Har bir yo'nalish+sana bo'yicha oxirgi tekshiruv natijasi: nechta poyezd, qaysi turda nechta bo'sh joy.
+  function noteRoute(key, trains) {
+    var free = {}, n = 0;
+    trains.forEach(function (tr) {
+      if ((tr.providerType || 'EXPRESS') !== 'EXPRESS') return;
+      n++;
+      (tr.cars || []).forEach(function (c) { var k = L.kindOf(c.type || '') || 'boshqa'; free[k] = (free[k] || 0) + (c.freeSeats || 0); });
+    });
+    st.routeInfo = st.routeInfo || {};
+    st.routeInfo[key] = { t: now(), trains: n, free: free };
+  }
+  function routeText(w) {
+    var info = st.routeInfo || {}, out = [];
+    liveDates(w).forEach(function (d) {
+      var r = info[w.dep.code + '|' + w.arv.code + '|' + d];
+      if (!r) { out.push(dmy(d) + ': hali tekshirilmadi'); return; }
+      var f = w.kinds.map(function (k) { return L.KIND_LABEL[k] + ' ' + (r.free[k] || 0); }).join(', ');
+      out.push(dmy(d) + ' (' + hhmm(r.t) + '): ' + (r.trains ? r.trains + ' poyezd, bo\'sh: ' + f : 'poyezd yo\'q'));
+    });
+    return out;
   }
 
   async function followHeld(acc) {
@@ -1323,6 +1347,7 @@
           ({ any: 'istalgan o\'rin', lower: 'faqat pastki', upper: 'faqat yuqori', mix: (+w.lowerCount || 0) + ' pastki + ' + Math.max(0, w.people.length - (+w.lowerCount || 0)) + ' yuqori' }[w.berth]) + (w.together ? ' · yonma-yon' : '') +
           (w.together && w.nearOk ? ' (bo\'lmasa yaqinrog\'i)' : '') + (w.partialOk ? ' · bo\'lib olsa ham bo\'ladi' : '') + (w.bokovoy ? ' · bokovoy ham' : '') + (w.train ? ' · №' + w.train : '') + (w.timeFrom || w.timeTo ? ' · ' + (w.timeFrom || '00:00') + '–' + (w.timeTo || '23:59') : '')) + '</div>' +
         (w.note && w.status !== 'held' ? '<div class="mut" style="color:#8a5a00">' + esc(w.note) + '</div>' : '') +
+        (w.status === 'active' ? '<div class="mut" style="margin-top:4px">🔎 ' + routeText(w).map(esc).join('<br>🔎 ') + '</div>' : '') +
         '<div class="row" style="margin-top:8px">' +
         (w.status === 'active' ? '<button class="btn" data-a="pause" data-id="' + w.id + '">⏸ To\'xtatish</button>' :
          w.status !== 'held' ? '<button class="btn p" data-a="resume" data-id="' + w.id + '">▶ Davom</button>' : '') +
