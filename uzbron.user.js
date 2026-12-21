@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.4
+// @version      1.9.5
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.4 (brauzer)'; },
+      version: function () { return '1.9.5 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -472,6 +472,22 @@
     try { console.log('[UzBron]', msg); } catch (e) {}
     if (ui && ui.open && ui.view === 'log') render();
   }
+
+  /* Bank sahifasi xato bersa yoki orqaga qaytilsa, bank foydalanuvchini /pages/cancel-order/<id> ga qaytaradi,
+     sayt esa o'sha sahifada bronni BEKOR QILADI. Dastur band qilgan bron bunday yo'qolmasligi uchun
+     o'sha sahifa ochilishi bilan Buyurtmalarim'ga o'tkazamiz: bron 12 daqiqa davomida saqlanib qoladi. */
+  (function guardCancelPage() {
+    var m = W.location.pathname.match(/\/pages\/cancel-order\/([^/?#]+)/);
+    if (!m) return;
+    var oid = decodeURIComponent(m[1]);
+    var ours = watches.some(function (w) { return (w.orders || []).some(function (o) { return String(o.oid) === oid; }); });
+    if (!ours) return;
+    watches.forEach(function (w) { (w.orders || []).forEach(function (o) { if (String(o.oid) === oid) { o.payUrl = null; o.linkTried = false; } }); });
+    save(K.watches, watches);
+    log('Bank sahifasidan qaytildi. Bron bekor qilinmadi — "Buyurtmalarim"da yoki yangi havola bilan to\'lang.', 'err');
+    W.location.replace(W.location.origin + '/uz/cabinet/orders');
+    throw new Error('UzBron: cancel-order sahifasi to\'xtatildi');
+  })();
 
   /* ===================== 3. Sayt bilan aloqa ===================== */
   function cookie(n) { var m = D.cookie.match(new RegExp('(?:^|; )' + n + '=([^;]+)')); return m ? decodeURIComponent(m[1]) : null; }
@@ -738,7 +754,7 @@
       var d = await ws.wait(oid, 'SELECT_PAYMENT_SUCCEEDED', 'SELECT_PAYMENT_FAILED');
       if (!d.paymentSystemId) throw new Error('bank raqami kelmadi');
       var r2 = await api('POST', '/api/v1/hamkorbank-web-view/prepare-payment', { id: d.paymentSystemId,
-        failedUrl: base + '/uz/pages/cancel-order/' + oid, successUrl: base + '/uz/pages/status-check' });
+        failedUrl: base + '/uz/cabinet/orders', successUrl: base + '/uz/pages/status-check' });
       if (r2.status !== 200) throw new Error('to\'lovni tayyorlash HTTP ' + r2.status);
       var d2 = await ws.wait(oid, 'PREPARE_PAYMENT_SUCCEEDED', 'PREPARE_PAYMENT_FAILED');
       return bankUrl(d2.payUrl);
@@ -761,7 +777,7 @@
       try {
         orders[i].payUrl = await payLink(orders[i].oid, acc);
         links.push(orders[i].payUrl); saveAll();
-      } catch (e) { log('To\'lov havolasi: ' + e.message, 'err'); }
+      } catch (e) { orders[i].linkTried = false; saveAll(); log('To\'lov havolasi: ' + e.message + ' — "To\'lov havolasini yaratish" tugmasi bilan qayta urinib ko\'ring.', 'err'); }
     }
     if (links.length) {
       log('To\'lov havolasi tayyor.', 'ok');
