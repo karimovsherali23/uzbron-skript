@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.5
+// @version      1.9.6
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.5 (brauzer)'; },
+      version: function () { return '1.9.6 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -1481,7 +1481,26 @@
       '<div class="card"><h3>Telegram xabar (ixtiyoriy)</h3><div class="mut">Bot tokeni</div><input data-c="tgToken" value="' + esc(cfg.tgToken) + '" style="width:100%">' +
       '<div class="mut" style="margin-top:6px">Chat ID</div><input data-c="tgChat" value="' + esc(cfg.tgChat) + '" inputmode="numeric" style="width:100%">' +
       '<button class="btn w" data-a="testtg">Sinov xabari</button></div>' +
+      '<div class="card"><h3>Buyurtma raqami bilan to\'lov havolasi</h3>' +
+      '<input data-e="manoid" value="' + esc(ui.manOid || '') + '" placeholder="UO7820KWGRQYZV" autocapitalize="characters" style="width:100%">' +
+      '<button class="btn p w" data-a="manlink"' + (ui.manBusy ? ' disabled' : '') + '>' + (ui.manBusy ? '⏳ Havola tayyorlanyapti…' : '🔗 Hamkorbank havolasini yaratish') + '</button>' +
+      (ui.manUrl ? '<a class="btn p w big" style="display:block;text-align:center;text-decoration:none" href="' + esc(ui.manUrl) + '" target="_blank" rel="noopener">💳 Hamkorbank orqali to\'lash</a>' : '') +
+      (ui.manErr ? '<div class="alert" style="margin-top:8px">' + esc(ui.manErr) + '</div>' : '') +
+      '<div class="hint">Faqat to\'lanmagan, muddati o\'tmagan (odatda 12 daqiqa ichidagi) faol bron uchun ishlaydi. Buyurtma raqamini "Buyurtmalarim" sahifasidan oling.</div></div>' +
       '<div class="mut">Versiya ' + esc(A.version ? A.version() : '') + '</div>';
+  }
+
+  async function manualLink(oid) {
+    var ac = account();
+    if (!ac) { ui.manErr = 'Avval saytga kiring.'; render(); return; }
+    ui.manBusy = true; ui.manErr = ''; ui.manUrl = ''; render();
+    try {
+      ui.manUrl = await payLink(oid, ac);
+      log('To\'lov havolasi tayyor (' + oid + ').', 'ok');
+    } catch (e) {
+      ui.manErr = e.message + ' — bron to\'langan yoki muddati o\'tgan bo\'lishi mumkin.';
+      log('Qo\'lda havola (' + oid + '): ' + e.message, 'err');
+    } finally { ui.manBusy = false; render(); }
   }
 
   function vLog() {
@@ -1582,6 +1601,12 @@
       if (!ac) { A.toast('Avval saytga kiring'); return; }
       if (wl) { A.toast('Havola yaratilyapti…'); makeLinks(wl, ac); }
       return;
+    }
+    if (a === 'manlink') {
+      var mi = ui.root.querySelector('[data-e=manoid]'), ov = mi && String(mi.value || '').trim().toUpperCase();
+      ui.manOid = ov || '';
+      if (!ov) { A.toast('Buyurtma raqamini kiriting'); return; }
+      manualLink(ov); return;
     }
     if (a === 'notifyperm') { try { A.askNotify(); A.notify('UzBron', 'Bildirishnomalar ishlayapti.', false); } catch (e) {} return; }
     if (a === 'home') openPanel('home');
