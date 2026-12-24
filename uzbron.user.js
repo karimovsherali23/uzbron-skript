@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.6
+// @version      1.9.7
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.6 (brauzer)'; },
+      version: function () { return '1.9.7 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -1114,6 +1114,7 @@
     var seatsTxt = made.map(function (m) { return m.seats.join(','); }).join(' + ');
     var label = L.KIND_LABEL[pick.kind] + ', ' + L.berthLabel(pick.seats, pick.total, pick.kind);
     setStatus(w, 'held', dmy(date) + ' №' + tr.number + ', ' + pick.car + '-vagon, joy ' + seatsTxt + ' (' + label + ')');
+    st.autoLink = st.autoLink || {}; st.autoLink[w.id] = 0;   // yangi bronda avto-havola uchun hisobni tiklash
     var text = w.name + ': ' + w.note + '. ' + hhmm(until) + ' gacha to\'lang! To\'lov havolasi bir necha soniyada keladi.' +
       (w.rest ? '\nQolgan ' + w.rest.people.length + ' kishi: to\'lov o\'tishi bilan ' + (w.rest.train ? 'o\'sha poyezdga' : 'o\'sha sanaga') + ' qidirishda davom etaman.' : '') +
       '\nBuyurtmalarim: https://eticket.uzrailpass.uz/uz/cabinet/orders';
@@ -1316,6 +1317,38 @@
   function find(id) { for (var i = 0; i < watches.length; i++) if (watches[i].id === id) return watches[i]; return null; }
   function namesOf(w) { return (w.people || []).map(function (id) { return friendNames[id] || '?'; }).join(', '); }
 
+  /* Bron kartasidagi to'lov qismi: havola o'zi yasaladi (3 martagacha avto-urinish), tayyor bo'lsa
+     "💳 Hamkorbank orqali to'lash" tugmasi chiqadi — foydalanuvchi Sozlamalarga kirmaydi. */
+  function heldPaySection(w) {
+    var orders = w.orders || [];
+    var h = orders.filter(function (o) { return o.payUrl; }).map(function (o, i) {
+      return '<a class="btn p w big" data-a="paylink" style="display:block;text-align:center;text-decoration:none" href="' + esc(o.payUrl) + '" target="_blank" rel="noopener">💳 Hamkorbank orqali to\'lash' + ((orders.length > 1) ? ' (' + (i + 1) + ')' : '') + '</a>';
+    }).join('');
+    var need = orders.some(function (o) { return !o.payUrl; });
+    if (need) {
+      if (!account()) {
+        h += '<button class="btn p w" data-a="login">Qayta kirib havola yarating</button>';
+      } else if (linkBusy[w.id]) {
+        h += '<div class="btn w" style="text-align:center">⏳ Hamkorbank havolasi tayyorlanyapti…</div>';
+      } else {
+        st.autoLink = st.autoLink || {};
+        var tries = st.autoLink[w.id] || 0;
+        if (tries < 3) {                                   // kartaning o'zida avtomatik yasashga 3 marta urinadi
+          st.autoLink[w.id] = tries + 1;
+          setTimeout(function () {
+            var ac = account();
+            if (ac && !linkBusy[w.id] && (w.orders || []).some(function (o) { return !o.payUrl; })) makeLinks(w, ac);
+          }, 50);
+          h += '<div class="btn w" style="text-align:center">⏳ Hamkorbank havolasi tayyorlanyapti…</div>';
+        } else {
+          h += '<button class="btn p w" data-a="mklink" data-id="' + w.id + '">🔗 Qayta urinish — Hamkorbank havolasi</button>';
+        }
+      }
+    }
+    h += '<button class="btn w" data-a="pay">Buyurtmalarim (saytda to\'lash)</button><button class="btn w" data-a="silence">🔕 Ovozni o\'chirish</button>';
+    return h;
+  }
+
   function vHome() {
     var acc = account(), h = '';
     if (!acc) h += '<div class="card"><b>Saytga kirilmagan</b><div class="mut">Kuzatuv kirishsiz ham ishlaydi. Bilet chiqsa, signal chalinadi va "KIRISH" tugmasi chiqadi: ' +
@@ -1331,11 +1364,7 @@
       var until = Math.max.apply(null, (w.orders || []).map(function (o) { return o.until; }).concat([0]));
       h += '<div class="card held"><b>✅ Band qilindi: ' + esc(w.name) + '</b><div>' + esc(w.note) + '</div>' +
         '<div class="mut">Yo\'lovchilar: ' + esc(namesOf(w)) + '</div><div style="margin:6px 0"><b>' + hhmm(until) + ' gacha to\'lang!</b></div>' +
-        (w.orders || []).filter(function (o) { return o.payUrl; }).map(function (o, i) {
-          return '<a class="btn p w big" data-a="paylink" style="display:block;text-align:center;text-decoration:none" href="' + esc(o.payUrl) + '" target="_blank" rel="noopener">💳 Hamkorbank orqali to\'lash' + ((w.orders.length > 1) ? ' (' + (i + 1) + ')' : '') + '</a>'; }).join('') +
-        ((w.orders || []).some(function (o) { return !o.payUrl && !o.linkTried; }) ? (linkBusy[w.id] ? '<div class="btn w" style="text-align:center">⏳ Havola tayyorlanyapti…</div>'
-          : '<button class="btn p w" data-a="mklink" data-id="' + w.id + '">🔗 To\'lov havolasini yaratish</button>') : '') +
-        '<button class="btn w" data-a="pay">Buyurtmalarim (saytda to\'lash)</button><button class="btn w" data-a="silence">🔕 Ovozni o\'chirish</button></div>';
+        heldPaySection(w) + '</div>';
     });
     h += '<div class="card"><div class="row"><div class="sp"><b>' + (running ? '🟢 Kuzatuv yoqilgan' : '⚪ Kuzatuv o\'chirilgan') + '</b>' +
       '<div class="mut">' + esc(st.blockedUntil > now() ? ('Sayt cheklovi: ' + hhmm(st.blockedUntil) + ' gacha kutyapman') : (st.msg || (running ? 'Birinchi tekshiruv tez orada' : ''))) + '</div></div>' +
@@ -1599,7 +1628,7 @@
       try { A.stopAlarm(); } catch (e) {}
       var wl = find(id), ac = account();
       if (!ac) { A.toast('Avval saytga kiring'); return; }
-      if (wl) { A.toast('Havola yaratilyapti…'); makeLinks(wl, ac); }
+      if (wl) { st.autoLink = st.autoLink || {}; st.autoLink[wl.id] = 0; A.toast('Havola yaratilyapti…'); makeLinks(wl, ac); }
       return;
     }
     if (a === 'manlink') {
