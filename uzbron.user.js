@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.9
+// @version      1.9.10
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.9 (brauzer)'; },
+      version: function () { return '1.9.10 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -1119,6 +1119,20 @@
       return 'next';
     }
     if (!made.length) return 'next';
+    // Sayt reserve'ga 200 qaytarsa ham, ba'zan bron chindan ushlanmaydi (saytda ko'rinmaydi). Shuni tekshiramiz:
+    // get-snapshot bilan holatni so'raymiz, Jurnalga yozamiz, va AGAR aniq bekor/xato bo'lsa — "band qilindi" demaymiz.
+    var snapStates = [];
+    for (var v = 0; v < made.length; v++) {
+      var sState = '';
+      try { sState = await lifecycle(made[v].oid, acc); } catch (e) {}
+      snapStates.push(sState || '—');
+    }
+    log(w.name + ': reserve OK — buyurtma ' + made.map(function (m) { return m.oid; }).join(',') + ' | saytdagi holat: ' + snapStates.join(','), 'hit');
+    if (snapStates.length && snapStates.every(function (s) { return s === 'CANCELLED' || s === 'FAILED'; })) {
+      w.rest = null;
+      log(w.name + ': sayt bronni darhol bekor qildi (' + snapStates.join(',') + '). "Band qilindi" demayman, qayta qidiryapman.', 'err');
+      return 'next';
+    }
     if (extraRest && extraRest.length) {
       // Qisman band qilindi: qolganlar shu sanaga (xohishga ko'ra shu poyezdga) to'lovdan keyin.
       var usedLow2 = 0; made.forEach(function (m) { m.seats.forEach(function (x) { if (x % 2) usedLow2++; }); });
