@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.7
+// @version      1.9.8
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.7 (brauzer)'; },
+      version: function () { return '1.9.8 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -454,7 +454,7 @@
   var logs = load(K.log, []);
   var running = !!load(K.run, false);
   var friendsCache = { at: 0, map: null };  // to'liq ma'lumot faqat xotirada
-  var st = { lastTick: 0, nextAt: 0, blockedUntil: 0, authLost: false, busy: false, msg: '', checks: 0, discCache: {} };
+  var st = { lastTick: 0, nextAt: 0, blockedUntil: 0, authLost: false, busy: false, msg: '', checks: 0, discCache: {}, noDisc: {} };
 
   function saveAll() { save(K.watches, watches); save(K.people, people); save(K.cfg, cfg); save(K.friends, friendNames); }
   function now() { return Date.now(); }
@@ -1016,9 +1016,11 @@
   async function tryDate(w, date, trains, acc) {
     var n = w.people.length;
     var list = trains.filter(function (tr) { return L.trainOk(tr, w, w.partialOk ? 1 : n); });
+    var seatTrains = 0, blocked = 0;   // joy bor poyezdlar soni; chegirma yo'qligi uchun o'tkazib yuborilganlar
     for (var i = 0; i < list.length; i++) {
       if (w.status !== 'active' || !running) return;
-      var tr = list[i], map = await seatMap(date, w.dep.code, w.arv.code, tr.number);
+      var tr = list[i], ndKey = w.id + '|' + date + '|' + tr.number;
+      var map = await seatMap(date, w.dep.code, w.arv.code, tr.number);
       if (!map) {
         // Xarita berilmadi. Kirilmagan bo'lsa: poyezdlar ro'yxatidagi bo'sh joylar soniga qarab chaqiramiz,
         // aniq joy kirganingizdan keyin tanlanadi. Kirilgan bo'lsa: bu poyezdda mos joy yo'q.
@@ -1028,7 +1030,12 @@
             var kd = L.kindOf(c.type || '');
             if (kd && w.kinds.indexOf(kd) >= 0 && (c.freeSeats || 0) >= need && (!best || c.freeSeats > best.freeSeats)) best = { kind: kd, freeSeats: c.freeSeats };
           });
-          if (best) { callUser(w, date, tr, { kind: best.kind, car: '', free: best.freeSeats }, 0); return; }
+          if (best) {
+            seatTrains++;
+            // Kirilgan paytda shu poyezdda chegirma sotilmasligini bilib qo'ygan bo'lsak, yolg'on signal chalmaymiz.
+            if (st.noDisc[ndKey]) { blocked++; continue; }
+            callUser(w, date, tr, { kind: best.kind, car: '', free: best.freeSeats }, 0); return;
+          }
         }
         continue;
       }
@@ -1038,21 +1045,29 @@
       }
       if (w.preferCar) picks.sort(function (a, b) { return (a.car === w.preferCar ? 0 : 1) - (b.car === w.preferCar ? 0 : 1); });
       if (!picks.length) continue;
+      seatTrains++;
+      if (st.noDisc[ndKey]) { blocked++; continue; }   // chegirma sotilmaydi — band qila olmaymiz, signal ham chalmaymiz
       var restIds = w.people.filter(function (x) { return ids.indexOf(x) < 0; });
       if (!acc) { callUser(w, date, tr, picks[0], restIds.length ? ids.length : 0); return; }
-      log(w.name + ': ' + dmy(date) + ' №' + tr.number + ' da ' + (restIds.length ? ids.length + ' kishiga ' : '') + 'mos joy bor, band qilyapman…', 'hit');
       var ppl;
       try { ppl = await buildPeople(w, date, tr, ids); }
       catch (e) {
         if (!e.skip) throw e;
-        if (st['skip' + w.id + tr.number] !== date) { st['skip' + w.id + tr.number] = date; log(w.name + ': ' + e.message + ', boshqa poyezdlarni kutyapman.', 'err'); }
+        st.noDisc[ndKey] = true; blocked++;   // shu poyezdda chegirma yo'qligini eslab qolamiz
+        if (st['skip' + w.id + tr.number] !== date) { st['skip' + w.id + tr.number] = date; log(w.name + ': ' + e.message + '.', 'err'); }
         continue;
       }
       if (!ppl) return;
+      log(w.name + ': ' + dmy(date) + ' №' + tr.number + ' da ' + (restIds.length ? ids.length + ' kishiga ' : '') + 'mos joy bor, band qilyapman…', 'hit');
       for (var k = 0; k < Math.min(3, picks.length); k++) {
         var r = await take(w, date, tr, picks[k], ppl, acc, restIds);
         if (r !== 'next') return;
       }
+    }
+    // Joy bor, lekin barcha poyezdlarda chegirma sotilmaydi va to'liq narx o'chiq: kuzatuvni to'xtatib, tushuntiramiz.
+    if (seatTrains > 0 && blocked >= seatTrains && !w.fullPriceOk) {
+      setStatus(w, 'paused', 'Bu yo\'nalish poyezdlarida chegirma sotilmaydi (' + dmy(date) + ')');
+      alertUser('Chegirma bu poyezdlarda yo\'q', w.name + ': ' + dmy(date) + ' — bu yo\'nalishdagi poyezdlarda tanlangan chegirma sotilmaydi. To\'liq narxda olish uchun sozlamalarda "To\'liq narx"ni yoqing, yoki yo\'lovchidan chegirmani olib tashlang.', false);
     }
   }
 
