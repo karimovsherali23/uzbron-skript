@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.10
+// @version      1.9.11
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.10 (brauzer)'; },
+      version: function () { return '1.9.11 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -1549,6 +1549,8 @@
       (ui.manUrl ? '<a class="btn p w big" style="display:block;text-align:center;text-decoration:none" href="' + esc(ui.manUrl) + '" target="_blank" rel="noopener">💳 Hamkorbank orqali to\'lash</a>' : '') +
       (ui.manErr ? '<div class="alert" style="margin-top:8px">' + esc(ui.manErr) + '</div>' : '') +
       '<div class="hint">Faqat to\'lanmagan, muddati o\'tmagan (odatda 12 daqiqa ichidagi) faol bron uchun ishlaydi. Buyurtma raqamini "Buyurtmalarim" sahifasidan oling.</div></div>' +
+      (A.checkUpdate ? '<div class="card"><h3>Yangilanish</h3><button class="btn w" data-a="checkupd">⬇️ Yangilanishni tekshirish</button>' +
+        '<div class="hint">Ilova o\'zi yangi versiyani yuklab, o\'rnatishni taklif qiladi.</div></div>' : '') +
       '<div class="mut">Versiya ' + esc(A.version ? A.version() : '') + '</div>';
   }
 
@@ -1670,6 +1672,7 @@
       if (!ov) { A.toast('Buyurtma raqamini kiriting'); return; }
       manualLink(ov); return;
     }
+    if (a === 'checkupd') { try { A.checkUpdate(); A.toast('Yangilanish tekshirilyapti…'); } catch (e) {} return; }
     if (a === 'notifyperm') { try { A.askNotify(); A.notify('UzBron', 'Bildirishnomalar ishlayapti.', false); } catch (e) {} return; }
     if (a === 'home') openPanel('home');
     else if (a === 'site') closePanel();
