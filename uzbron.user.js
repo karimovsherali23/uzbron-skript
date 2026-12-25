@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UzBron — bilet kuzatuvi
 // @namespace    uzbron
-// @version      1.9.8
+// @version      1.9.9
 // @description  eticket.uzrailpass.uz: kuzatuv, bilet chiqsa signal, kirishingiz bilan darhol band qilish. Shaxsiy foydalanish uchun.
 // @match        https://eticket.uzrailpass.uz/*
 // @run-at       document-start
@@ -412,7 +412,7 @@
       },
       batteryFree: function () { return true; },
       toast: function (m) { toast(m); },
-      version: function () { return '1.9.8 (brauzer)'; },
+      version: function () { return '1.9.9 (brauzer)'; },
       web: true,
       askNotify: function () { try { if (W.Notification) W.Notification.requestPermission(); } catch (e) {} audio(); },
       unlockAudio: audio
@@ -454,7 +454,7 @@
   var logs = load(K.log, []);
   var running = !!load(K.run, false);
   var friendsCache = { at: 0, map: null };  // to'liq ma'lumot faqat xotirada
-  var st = { lastTick: 0, nextAt: 0, blockedUntil: 0, authLost: false, busy: false, msg: '', checks: 0, discCache: {}, noDisc: {} };
+  var st = { lastTick: 0, nextAt: 0, blockedUntil: 0, authLost: false, busy: false, msg: '', checks: 0, discCache: {}, noDisc: {}, freeSeen: {} };
 
   function saveAll() { save(K.watches, watches); save(K.people, people); save(K.cfg, cfg); save(K.friends, friendNames); }
   function now() { return Date.now(); }
@@ -984,15 +984,17 @@
       var extra = people[id] || {}, item = Object.assign({}, fr, { lower: (w.lowerFor || []).indexOf(id) >= 0, discount: null });
       if (extra.discount) {
         if (!/^\d{14}$/.test(extra.pinfl || '')) { setStatus(w, 'paused', (friendNames[id] || '') + ': chegirma uchun JSHSHIR (14 raqam) kiritilmagan'); return null; }
-        var kinds = await discountsAvailable(date, w, tr), res;
-        if (kinds && !kinds.some(function (k) { return k === extra.discount || k.indexOf(extra.discount + '_') === 0; })) {
-          var why = '№' + tr.number + ' poyezdida "' + discName(extra.discount) + '" chegirmasi sotilmaydi';
-          if (!w.fullPriceOk) { var er = new Error(why); er.skip = true; throw er; }   // boshqa poyezdni ko'ramiz
-          res = { ok: false, msg: why };
-        }
-        else res = await checkDiscount(fr, extra, w, date, tr.brand || '');
+        // discountsAvailable faqat maslahat — ba'zan bo'sh yoki noto'g'ri keladi. Haqiqiy javobni privileged-users/check
+        // beradi, shuning uchun har doim o'shani so'raymiz; ro'yxatda yo'qligini faqat xabar matni uchun ishlatamiz.
+        var kinds = await discountsAvailable(date, w, tr);
+        var notListed = !!(kinds && !kinds.some(function (k) { return k === extra.discount || k.indexOf(extra.discount + '_') === 0; }));
+        var res = await checkDiscount(fr, extra, w, date, tr.brand || '');
         if (res.ok) item.discount = { type: extra.discount, pinfl: extra.pinfl, names: res.names };
         else if (!w.fullPriceOk) {
+          if (notListed) {   // sayt bu poyezdda bu chegirmani umuman sotmaydi — boshqa poyezdni ko'ramiz
+            var er = new Error('№' + tr.number + ' poyezdida "' + discName(extra.discount) + '" chegirmasi sotilmaydi');
+            er.skip = true; throw er;
+          }
           setStatus(w, 'paused', (friendNames[id] || '') + ': chegirma tasdiqlanmadi — ' + res.msg);
           alertUser('Chegirma tasdiqlanmadi', w.name + ': ' + (friendNames[id] || '') + ' — ' + res.msg + '. Kuzatuv to\'xtatildi.', false);
           return null;
@@ -1015,30 +1017,33 @@
   }
   async function tryDate(w, date, trains, acc) {
     var n = w.people.length;
+    // Login YO'Q: band qila olmaymiz. Faqat bo'sh joy YANGIDAN paydo bo'lganda (0/kam -> yetarli) signal beramiz.
+    // Doimo bo'sh turgan joy uchun yolg'on "bilet chiqdi" chalmaymiz. Shu uchun poyezdni 0 joyli paytida ham kuzatamiz.
+    if (!acc) {
+      var need0 = w.partialOk ? 1 : n;
+      var cands = trains.filter(function (tr) { return L.trainOk(tr, w, 0); });   // n=0: bo'sh joy soniga qaramay, vaqt/raqam mos poyezdlar
+      for (var a = 0; a < cands.length; a++) {
+        if (w.status !== 'active' || !running) return;
+        var trc = cands[a], k0 = w.id + '|' + date + '|' + trc.number, free0 = 0, kind0 = w.kinds[0];
+        (trc.cars || []).forEach(function (c) {
+          var kd = L.kindOf(c.type || '');
+          if (kd && w.kinds.indexOf(kd) >= 0) { var fs = c.freeSeats || 0; if (fs > free0) { free0 = fs; kind0 = kd; } }
+        });
+        var prev0 = st.freeSeen[k0];
+        st.freeSeen[k0] = free0;
+        if (free0 >= need0 && prev0 != null && prev0 < need0 && !st.noDisc[k0]) {
+          callUser(w, date, trc, { kind: kind0, car: '', free: free0 }, 0); return;
+        }
+      }
+      return;
+    }
     var list = trains.filter(function (tr) { return L.trainOk(tr, w, w.partialOk ? 1 : n); });
     var seatTrains = 0, blocked = 0;   // joy bor poyezdlar soni; chegirma yo'qligi uchun o'tkazib yuborilganlar
     for (var i = 0; i < list.length; i++) {
       if (w.status !== 'active' || !running) return;
       var tr = list[i], ndKey = w.id + '|' + date + '|' + tr.number;
       var map = await seatMap(date, w.dep.code, w.arv.code, tr.number);
-      if (!map) {
-        // Xarita berilmadi. Kirilmagan bo'lsa: poyezdlar ro'yxatidagi bo'sh joylar soniga qarab chaqiramiz,
-        // aniq joy kirganingizdan keyin tanlanadi. Kirilgan bo'lsa: bu poyezdda mos joy yo'q.
-        if (!acc) {
-          var need = w.partialOk ? 1 : n, best = null;
-          (tr.cars || []).forEach(function (c) {
-            var kd = L.kindOf(c.type || '');
-            if (kd && w.kinds.indexOf(kd) >= 0 && (c.freeSeats || 0) >= need && (!best || c.freeSeats > best.freeSeats)) best = { kind: kd, freeSeats: c.freeSeats };
-          });
-          if (best) {
-            seatTrains++;
-            // Kirilgan paytda shu poyezdda chegirma sotilmasligini bilib qo'ygan bo'lsak, yolg'on signal chalmaymiz.
-            if (st.noDisc[ndKey]) { blocked++; continue; }
-            callUser(w, date, tr, { kind: best.kind, car: '', free: best.freeSeats }, 0); return;
-          }
-        }
-        continue;
-      }
+      if (!map) continue;   // kirilgan, lekin xarita yo'q => bu poyezdda aniq mos joy ko'rinmadi
       var picks = L.choose(map, w), ids = w.people;
       if (!picks.length && w.partialOk && n > 1) {
         for (var kk = n - 1; kk >= 1 && !picks.length; kk--) { var sw = subWatch(w, kk); picks = L.choose(map, sw); if (picks.length) ids = sw.people; }
@@ -1048,7 +1053,6 @@
       seatTrains++;
       if (st.noDisc[ndKey]) { blocked++; continue; }   // chegirma sotilmaydi — band qila olmaymiz, signal ham chalmaymiz
       var restIds = w.people.filter(function (x) { return ids.indexOf(x) < 0; });
-      if (!acc) { callUser(w, date, tr, picks[0], restIds.length ? ids.length : 0); return; }
       var ppl;
       try { ppl = await buildPeople(w, date, tr, ids); }
       catch (e) {
